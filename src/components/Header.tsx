@@ -43,6 +43,7 @@ interface HeaderProps {
   walletBalance?: number;
   onOpenWallet?: () => void;
   onOpenAdminWallet?: () => void;
+  onOpenAdmin?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -67,6 +68,7 @@ export const Header: React.FC<HeaderProps> = ({
   walletBalance,
   onOpenWallet,
   onOpenAdminWallet,
+  onOpenAdmin,
 }) => {
   const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -111,8 +113,13 @@ export const Header: React.FC<HeaderProps> = ({
       onOpenAuth('login');
       return;
     }
-    if (user.role === 'owner') onNavigate('owner');
-    else onNavigate('guest');
+    if (user.role === 'admin' && onOpenAdmin) {
+      onOpenAdmin();
+    } else if (user.role === 'owner') {
+      onNavigate('owner');
+    } else {
+      onNavigate('guest');
+    }
     setProfileDropdownOpen(false);
     setMobileMenuOpen(false);
   };
@@ -234,6 +241,19 @@ export const Header: React.FC<HeaderProps> = ({
         {/* ZONE 3 (RIGHT): Inbox, Notifications, Admin, Profile Menu    */}
         {/* ============================================================ */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 text-xs font-medium shrink-0">
+          {/* Owner/Admin Header Item (rendered ONLY when server-verified session has role === 'admin') */}
+          {user?.role === 'admin' && onOpenAdmin && (
+            <button
+              type="button"
+              onClick={onOpenAdmin}
+              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-500 text-stone-950 font-extrabold text-xs hover:bg-amber-400 transition-colors cursor-pointer shadow-xs shrink-0"
+              title="Open AirBus Admin Console"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>Admin</span>
+            </button>
+          )}
+
           {/* Wallet Balance Pill (Till 943210 Top-Up) */}
           {user && (
             <button
@@ -696,6 +716,19 @@ export const Header: React.FC<HeaderProps> = ({
                 <UserIcon className="w-4 h-4" />
                 <span>Open Dashboard ({user.role === 'owner' ? 'Host Mode' : user.role === 'admin' ? 'Admin Console' : 'Guest Mode'})</span>
               </button>
+              {user.role === 'admin' && onOpenAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenAdmin();
+                    setMobileMenuOpen(false);
+                  }}
+                  className="text-left py-1.5 text-amber-600 dark:text-amber-400 font-extrabold flex items-center gap-2"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Admin</span>
+                </button>
+              )}
               {user.role === 'admin' && onOpenAdminWallet && (
                 <button
                   type="button"

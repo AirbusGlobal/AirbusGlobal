@@ -82,6 +82,7 @@ import { ListingMediaViewer } from './ListingMediaViewer';
 import { SharedVideoPlayer } from './shared/SharedVideoPlayer';
 import { formatEATDateTime } from '../utils/time';
 import { MPESA_CONFIG, PaymentStatus, isDepositRecord } from '../shared/paymentConstants';
+import { AdminSubTab, getAdminPortalHref, isAdminRoute } from '../config/adminRoute';
 
 interface AdminDashboardProps {
   adminUser: User;
@@ -144,14 +145,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onPaymentModerated,
   initialTab,
 }) => {
-  const [tab, setTab] = useState<
-    'queue' | 'review-queue' | 'wallets' | 'ads' | 'plans' | 'listings' | 'media' | 'users' | 'reports' | 'reviews' | 'audit' | 'posts' | 'withdrawals' | 'settings' | 'treasury' | 'dormant' | 'negotiations' | 'trip-dating' | 'plus-local'
-  >(initialTab === 'treasury' ? 'treasury' : initialTab === 'review-queue' ? 'review-queue' : 'queue');
+  const VALID_ADMIN_TABS = new Set<AdminSubTab>([
+    'queue',
+    'review-queue',
+    'wallets',
+    'ads',
+    'plans',
+    'listings',
+    'media',
+    'users',
+    'reports',
+    'reviews',
+    'audit',
+    'posts',
+    'withdrawals',
+    'settings',
+    'treasury',
+    'dormant',
+    'negotiations',
+    'trip-dating',
+    'plus-local',
+  ]);
+  const resolveInitialTab = (candidate?: string): AdminSubTab =>
+    candidate && VALID_ADMIN_TABS.has(candidate as AdminSubTab) ? (candidate as AdminSubTab) : 'queue';
+
+  const [tab, setTab] = useState<AdminSubTab>(() => resolveInitialTab(initialTab));
 
   useEffect(() => {
-    if (initialTab === 'treasury') setTab('treasury');
-    else if (initialTab === 'review-queue') setTab('review-queue');
+    if (initialTab && VALID_ADMIN_TABS.has(initialTab as AdminSubTab)) {
+      setTab(initialTab as AdminSubTab);
+    }
   }, [initialTab]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && isAdminRoute(window.location.pathname)) {
+      const nextHref = getAdminPortalHref(tab);
+      if (window.location.pathname !== nextHref) {
+        try {
+          window.history.replaceState(window.history.state, '', nextHref);
+        } catch {}
+      }
+    }
+  }, [tab]);
 
   // Plan adjustment form state
   const [targetHost, setTargetHost] = useState(users.find(u => u.role === 'owner')?.email || 'owner@airbus.ke');
@@ -5608,6 +5643,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         ) : (
                           <span className="text-stone-400 text-[11px]">ID Pending</span>
                         )}
+                        {u.emailVerified ? (
+                          <span className="text-sky-600 dark:text-sky-400 font-bold text-[11px]">
+                            Email Verified
+                          </span>
+                        ) : (
+                          <span className="text-stone-400 text-[11px]">Email Unverified</span>
+                        )}
 
                         {u.isSuspended && (
                           <span className="bg-rose-600 text-white font-black px-2 py-0.5 rounded-full text-[10px] uppercase">
@@ -5632,7 +5674,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center flex-wrap gap-2 shrink-0">
+                      {u.email?.toLowerCase() !== adminUser?.email?.toLowerCase() && u.emailVerified && (
+                        u.role === 'admin' ? (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await api.updateUserAdminRole(u.email, 'owner');
+                                showToast?.(`Revoked admin role from ${u.email}.`);
+                                loadAdminUsers();
+                                loadAdminData();
+                              } catch (err: any) {
+                                showToast?.(err?.message || 'Could not revoke admin role.');
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800 hover:bg-amber-200 cursor-pointer"
+                          >
+                            Revoke Admin
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await api.updateUserAdminRole(u.email, 'admin');
+                                showToast?.(`Granted admin role to ${u.email}.`);
+                                loadAdminUsers();
+                                loadAdminData();
+                              } catch (err: any) {
+                                showToast?.(err?.message || 'Could not grant admin role.');
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-full text-xs font-bold bg-amber-500 text-stone-950 hover:bg-amber-400 cursor-pointer"
+                          >
+                            Grant Admin
+                          </button>
+                        )
+                      )}
                       {u.isSuspended ? (
                         <button
                           onClick={async () => {
@@ -6067,15 +6146,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {auditLogs.map(log => (
               <div
                 key={log.id}
-                className="p-3 bg-white dark:bg-[#15171e] rounded-xl border border-stone-200 dark:border-stone-800 text-xs font-mono flex items-center justify-between"
+                className="p-3 bg-white dark:bg-[#15171e] rounded-xl border border-stone-200 dark:border-stone-800 text-xs font-mono flex flex-col sm:flex-row sm:items-center justify-between gap-2"
               >
-                <div>
-                  <span className="text-amber-600 font-bold mr-2">[{log.action}]</span>
-                  <span className="text-stone-700 dark:text-stone-300">{log.details}</span>
-                  <span className="text-stone-400 ml-2">by {log.actorEmail}</span>
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-amber-600 font-bold">[{log.action}]</span>
+                    <span className="text-stone-900 dark:text-white font-semibold">
+                      who: {log.who || log.actorEmail}
+                    </span>
+                    <span className="text-stone-500">
+                      target: {log.target || '-'}
+                    </span>
+                    <span className="text-stone-500">
+                      ip: {log.ip || 'internal'}
+                    </span>
+                  </div>
+                  <div className="text-stone-600 dark:text-stone-300">{log.details}</div>
                 </div>
                 <div className="text-stone-400 text-[10px] shrink-0">
-                  {new Date(log.createdAt).toLocaleString()}
+                  {new Date(log.timestamp || log.createdAt).toLocaleString()}
                 </div>
               </div>
             ))}

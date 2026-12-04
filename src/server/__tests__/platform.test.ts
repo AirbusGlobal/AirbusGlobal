@@ -2806,7 +2806,305 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
       if (prevGeminiKey !== undefined) process.env.GEMINI_API_KEY = prevGeminiKey;
     }
   });
+
+  it('35A. Unauthenticated visitor: robots.txt & X-Robots-Tag noindex enforced, admin APIs return 401, live updates hide pending counters', async () => {
+    const robotsRes = await fetch(`${baseUrl}/robots.txt`);
+    assert.equal(robotsRes.status, 200);
+    const robotsTxt = await robotsRes.text();
+    assert.ok(robotsTxt.includes('Disallow: /admin'), 'robots.txt must disallow /admin');
+    assert.ok(robotsTxt.includes('Disallow: /admin-portal-k7x2q9'), 'robots.txt must disallow /admin-portal-k7x2q9');
+
+    for (const adminPath of ['/admin', '/admin/users', '/AirbusGlobal/admin']) {
+      const pageRes = await fetch(`${baseUrl}${adminPath}`, { redirect: 'manual' });
+      assert.equal(pageRes.headers.get('x-robots-tag'), 'noindex, nofollow', `${adminPath} must send X-Robots-Tag: noindex, nofollow`);
+    }
+
+    for (const apiPath of ['/api/admin/overview', '/api/admin/payments', '/api/admin/audit-logs', '/api/admin/users']) {
+      const res = await fetch(`${baseUrl}${apiPath}`);
+      assert.equal(res.status, 401, `Unauthenticated ${apiPath} must return 401`);
+      assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
+    }
+
+    const liveRes = await apiJson<{ counts: { pendingPayments: number; pendingStays: number; flaggedMedia: number; pendingReports: number } }>(
+      '/api/live/updates'
+    );
+    assert.equal(liveRes.status, 200);
+    assert.equal(liveRes.data.counts.pendingPayments, 0);
+    assert.equal(liveRes.data.counts.pendingStays, 0);
+    assert.equal(liveRes.data.counts.flaggedMedia, 0);
+    assert.equal(liveRes.data.counts.pendingReports, 0);
+  });
+
+  it('35B. Non-admin sessions (Guest & Host) receive 403 across all admin & moderation endpoints and zeroed live admin counters', async () => {
+    const protectedEndpoints: Array<{ method: string; path: string; body?: any }> = [
+      { method: 'GET', path: '/api/admin/overview' },
+      { method: 'GET', path: '/api/admin/users' },
+      { method: 'GET', path: '/api/admin/audit-logs' },
+      { method: 'GET', path: '/api/admin/payments' },
+      { method: 'PATCH', path: '/api/settings', body: { platformName: 'Tampered' } },
+      { method: 'POST', path: '/api/posts/nonexistent/moderate', body: { status: 'approved' } },
+      { method: 'POST', path: '/api/ads/nonexistent/approve', body: {} },
+      { method: 'POST', path: '/api/ads/nonexistent/reject', body: { reason: 'Attempted non-admin reject' } },
+    ];
+
+    for (const tok of [guestToken, hostToken]) {
+      for (const ep of protectedEndpoints) {
+        const res = await apiJson(ep.path, { method: ep.method, token: tok, body: ep.body });
+        assert.equal(res.status, 403, `${ep.method} ${ep.path} must reject non-admin with 403 (got ${res.status})`);
+      }
+      const liveRes = await apiJson<{ counts: { pendingPayments: number; pendingStays: number; flaggedMedia: number; pendingReports: number } }>(
+        '/api/live/updates',
+        { token: tok }
+      );
+      assert.equal(liveRes.status, 200);
+      assert.equal(liveRes.data.counts.pendingPayments, 0);
+      assert.equal(liveRes.data.counts.pendingStays, 0);
+      assert.equal(liveRes.data.counts.flaggedMedia, 0);
+      assert.equal(liveRes.data.counts.pendingReports, 0);
+    }
+  });
+
+  it('35C. Owner login & verified admin grant/revoke work securely; unverified users & primary owner demotion are blocked', async () => {
+    const meAdmin = await apiJson<{ user: any }>('/api/auth/me', { token: adminToken });
+    assert.equal(meAdmin.status, 200);
+    assert.equal(meAdmin.data.user.role, 'admin');
+    assert.equal(meAdmin.data.user.emailVerified, true);
+
+    const overviewOk = await apiJson('/api/admin/overview', { token: adminToken });
+    assert.equal(overviewOk.status, 200);
+
+    // Register an unverified user and ensure admin role cannot be granted while emailVerified === false
+    const uniq = Date.now().toString(36).toUpperCase();
+    const unverifiedUsername = `Unverified_${uniq}`;
+    const unverifiedReg = await apiJson<{ user: any; token: string }>('/api/auth/register', {
+      method: 'POST',
+      body: { portal: 'guest', username: unverifiedUsername, password: `Unv@${uniq}9!` },
+    });
+    assert.equal(unverifiedReg.status, 201);
+    assert.equal(unverifiedReg.data.user.emailVerified, false);
+
+    const grantUnverified = await apiJson<{ error: string }>(
+      `/api/admin/users/${encodeURIComponent(unverifiedReg.data.user.email)}/role`,
+      { method: 'POST', token: adminToken, body: { role: 'admin' } }
+    );
+    assert.equal(grantUnverified.status, 400, 'Granting admin to unverified user must fail');
+
+    // Grant admin to verified host (owner@airbus.ke has emailVerified === true)
+    const grantHost = await apiJson<{ user: any }>('/api/admin/users/owner%40airbus.ke/role', {
+      method: 'POST',
+      token: adminToken,
+      body: { role: 'admin' },
+    });
+    assert.equal(grantHost.status, 200);
+    assert.equal(grantHost.data.user.role, 'admin');
+
+    // Prior hostToken was invalidated on role change; logging in now grants admin access
+    const hostTokenAfterGrant = await apiJson('/api/admin/overview', { token: hostToken });
+    assert.equal(hostTokenAfterGrant.status, 401, 'Old token must be invalidated when role changes');
+
+    const promotedLogin = await apiJson<{ user: any; token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'owner@airbus.ke', password: 'Mutua@Westlands91#' },
+    });
+    assert.equal(promotedLogin.status, 200);
+    assert.equal(promotedLogin.data.user.role, 'admin');
+    const promotedAdminToken = promotedLogin.data.token;
+
+    const promotedOverview = await apiJson('/api/admin/overview', { token: promotedAdminToken });
+    assert.equal(promotedOverview.status, 200);
+
+    // Primary owner cannot be demoted
+    const demoteOwner = await apiJson('/api/admin/users/kamalahari93%40gmail.com/role', {
+      method: 'POST',
+      token: adminToken,
+      body: { role: 'owner' },
+    });
+    assert.equal(demoteOwner.status, 400, 'Primary owner demotion must be blocked');
+
+    // Revoke admin from owner@airbus.ke -> promotedAdminToken immediately fails & re-login returns role 'owner'
+    const revokeHost = await apiJson<{ user: any }>('/api/admin/users/owner%40airbus.ke/role', {
+      method: 'POST',
+      token: adminToken,
+      body: { role: 'owner' },
+    });
+    assert.equal(revokeHost.status, 200);
+    assert.equal(revokeHost.data.user.role, 'owner');
+
+    const revokedOverview = await apiJson('/api/admin/overview', { token: promotedAdminToken });
+    assert.equal(revokedOverview.status, 401);
+
+    const reLoginHost = await apiJson<{ user: any; token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: { portal: 'owner', username: 'DavidMutua', password: 'Mutua@Westlands91#' },
+    });
+    assert.equal(reLoginHost.status, 200);
+    assert.equal(reLoginHost.data.user.role, 'owner');
+    hostToken = reLoginHost.data.token;
+    const hostOverviewAfterRevoke = await apiJson('/api/admin/overview', { token: hostToken });
+    assert.equal(hostOverviewAfterRevoke.status, 403);
+  });
+
+  it('35D. Admin logout and session expiry immediately revoke admin access', async () => {
+    const freshAdminLogin = await apiJson<{ token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'kamalahari93@gmail.com', password: '2019xyz//' },
+    });
+    assert.equal(freshAdminLogin.status, 200);
+    const tempToken = freshAdminLogin.data.token;
+
+    const beforeLogout = await apiJson('/api/admin/overview', { token: tempToken });
+    assert.equal(beforeLogout.status, 200);
+
+    const logoutRes = await apiJson('/api/auth/logout', { method: 'POST', token: tempToken });
+    assert.equal(logoutRes.status, 200);
+
+    const meAfterLogout = await apiJson('/api/auth/me', { token: tempToken });
+    assert.equal(meAfterLogout.status, 401);
+    const overviewAfterLogout = await apiJson('/api/admin/overview', { token: tempToken });
+    assert.equal(overviewAfterLogout.status, 401);
+
+    // Verify expired session token fails immediately
+    const secondAdminLogin = await apiJson<{ token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'kamalahari93@gmail.com', password: '2019xyz//' },
+    });
+    assert.equal(secondAdminLogin.status, 200);
+    const expiringToken = secondAdminLogin.data.token;
+    const sessionRow = (db as any).data.authSessions?.[expiringToken];
+    assert.ok(sessionRow);
+    sessionRow.expiresAt = Date.now() - 5000;
+
+    const expiredOverview = await apiJson('/api/admin/overview', { token: expiringToken });
+    assert.equal(expiredOverview.status, 401);
+  });
+
+  it('35E. Privilege escalation via register/profile and retired /api/admin-portal/* setup endpoints are blocked', async () => {
+    const uniq = Date.now().toString(36).toUpperCase();
+    for (const payload of [
+      { portal: 'guest', username: `EscAdmin_${uniq}`, password: `Esc@${uniq}1!`, role: 'admin' },
+      { portal: 'admin', username: `EscPortal_${uniq}`, password: `Esc@${uniq}1!` },
+      { portal: 'guest', username: `EscVer_${uniq}`, password: `Esc@${uniq}1!`, emailVerified: true },
+      { portal: 'guest', username: 'kamalahari93@gmail.com', password: `Esc@${uniq}1!` },
+    ]) {
+      const regRes = await apiJson('/api/auth/register', { method: 'POST', body: payload });
+      assert.equal(regRes.status, 403, `Escalated registration payload ${JSON.stringify(payload)} must return 403`);
+    }
+
+    const escProfile = await apiJson('/api/auth/profile', {
+      method: 'PATCH',
+      token: guestToken,
+      body: { role: 'admin', emailVerified: true, name: 'Attacker' },
+    });
+    assert.equal(escProfile.status, 403, 'PATCH /api/auth/profile with role/emailVerified must return 403');
+    const guestCheck = await apiJson<{ user: any }>('/api/auth/me', { token: guestToken });
+    assert.equal(guestCheck.data.user.role, 'guest');
+
+    const retiredStatus = await apiJson('/api/admin-portal/status');
+    assert.equal(retiredStatus.status, 410);
+    const retiredSetup = await apiJson('/api/admin-portal/setup', {
+      method: 'POST',
+      body: { email: 'attacker@example.com', password: 'Password123!', setupKey: 'airbus-setup-2026' },
+    });
+    assert.equal(retiredSetup.status, 410);
+    const retiredReset = await apiJson('/api/admin-portal/reset-password', {
+      method: 'POST',
+      body: { email: 'kamalahari93@gmail.com', newPassword: 'Password123!', setupKey: 'airbus-setup-2026' },
+    });
+    assert.equal(retiredReset.status, 410);
+  });
+
+  it('35F. Rate limiting enforces 429 on abusive login and admin API bursts without blocking regular traffic', async () => {
+    let login429 = false;
+    for (let i = 0; i < 35; i++) {
+      const res = await apiJson('/api/auth/login', {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': '198.51.100.88' },
+        body: { email: 'nonexistent@example.com', password: 'WrongPassword1!' },
+      });
+      if (res.status === 429) {
+        login429 = true;
+        break;
+      }
+    }
+    assert.equal(login429, true, 'Login rate limiter must return HTTP 429 on excessive attempts');
+
+    let admin429 = false;
+    for (let batch = 0; batch < 7 && !admin429; batch++) {
+      const results = await Promise.all(
+        Array.from({ length: 50 }, () =>
+          apiJson('/api/admin/audit-logs', {
+            token: adminToken,
+            headers: { 'X-Forwarded-For': '198.51.100.77' },
+          })
+        )
+      );
+      if (results.some(r => r.status === 429)) {
+        admin429 = true;
+      }
+    }
+    assert.equal(admin429, true, 'Admin rate limiter must return HTTP 429 on abusive admin API bursts');
+  });
+
+  it('35G. Legacy /admin-portal-k7x2q9* URLs return 302 redirect to /admin with X-Robots-Tag: noindex, nofollow', async () => {
+    for (const legacyPath of [
+      '/admin-portal-k7x2q9',
+      '/admin-portal-k7x2q9/payments',
+      '/AirbusGlobal/admin-portal-k7x2q9',
+    ]) {
+      const res = await fetch(`${baseUrl}${legacyPath}`, { redirect: 'manual' });
+      assert.equal(res.status, 302, `${legacyPath} must respond with HTTP 302`);
+      assert.equal(res.headers.get('location'), '/admin');
+      assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
+    }
+  });
+
+  it('35H. Sensitive admin actions record structured audit logs with (who, action, target, timestamp, ip)', async () => {
+    const beforeSettings = await apiJson<{ settings: any }>('/api/settings');
+    const prevCurrency = beforeSettings.data.settings?.defaultCurrency || 'KES';
+
+    const patchRes = await apiJson('/api/settings', {
+      method: 'PATCH',
+      token: adminToken,
+      headers: { 'X-Forwarded-For': '198.51.100.99' },
+      body: { defaultCurrency: prevCurrency },
+    });
+    assert.equal(patchRes.status, 200);
+
+    const logsRes = await apiJson<{ logs: any[] }>('/api/admin/audit-logs', { token: adminToken });
+    assert.equal(logsRes.status, 200);
+    const matchingLog = logsRes.data.logs.find(
+      l => l.action === 'settings_update' && l.ip === '198.51.100.99'
+    );
+    assert.ok(matchingLog, 'Expected audit log for settings_update with client IP 198.51.100.99');
+    assert.equal(matchingLog.who, 'kamalahari93@gmail.com');
+    assert.ok(matchingLog.target);
+    assert.ok(matchingLog.timestamp || matchingLog.createdAt);
+
+    // Non-admins cannot read audit logs
+    const guestAudit = await apiJson('/api/admin/audit-logs', { token: guestToken });
+    assert.equal(guestAudit.status, 403);
+  });
+
+  it('35I. Additive v8 migration runs idempotently and preserves all existing users, stays, bookings, and payment records', async () => {
+    const beforeUsers = db.getRaw().users.length;
+    const beforeStays = db.getRaw().stays.length;
+    const beforeBookings = db.getRaw().bookings.length;
+    const beforePayments = db.getRaw().paymentRecords.length;
+
+    const rolled = db.rollbackMigration('v8_unified_admin_owner_and_audit');
+    assert.equal(typeof rolled, 'boolean');
+    db.runStartupMigrations();
+    db.runStartupMigrations();
+
+    const appliedIds = (db.getRaw().appliedMigrations || []).map(m => m.id);
+    assert.ok(appliedIds.includes('v8_unified_admin_owner_and_audit'));
+    assert.equal(db.getRaw().users.length, beforeUsers);
+    assert.equal(db.getRaw().stays.length, beforeStays);
+    assert.equal(db.getRaw().bookings.length, beforeBookings);
+    assert.equal(db.getRaw().paymentRecords.length, beforePayments);
+  });
 });
+
 
 
 

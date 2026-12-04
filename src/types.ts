@@ -17,6 +17,7 @@ export interface User {
   photos?: string[];
   videos?: string[];
   idVerified: boolean;
+  emailVerified?: boolean;
   isVVVIP?: boolean;
   isPlusVVVIP?: boolean;
   vvvipExpiresAt?: number;
@@ -735,7 +736,11 @@ export interface AuditLog {
   id: string;
   action: string;
   actorEmail: string;
+  who?: string;
+  target?: string;
+  ip?: string;
   details: string;
+  timestamp?: number;
   createdAt: number;
 }
 
@@ -1144,7 +1149,7 @@ export interface ReferralCommissionRecord {
 export interface PlatformSettings {
   adPricePerDay: number; // Default: 100 KES
   adPlatformFeePercent: number; // Default: 30%
-  maxAdSlotsPerPost: number; // Default: 10
+  maxAdSlotsPerPost: number; // Default: 5
   referralCommissionPercent: number; // Default: 10%
   referralDurationDays: number; // Default: 365
   minWithdrawalKes: number; // Default: 500

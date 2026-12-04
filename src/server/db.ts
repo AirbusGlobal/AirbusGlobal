@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { AsyncLocalStorage } from 'async_hooks';
 import bcrypt from 'bcryptjs';
 import {
   DatabaseSchema,
@@ -108,7 +109,7 @@ import {
 export const DEFAULT_SETTINGS: PlatformSettings = {
   adPricePerDay: 100,
   adPlatformFeePercent: 30,
-  maxAdSlotsPerPost: 10,
+  maxAdSlotsPerPost: 5,
   referralCommissionPercent: 10,
   referralDurationDays: 365,
   minWithdrawalKes: 500,
@@ -280,6 +281,10 @@ function passwordsTooSimilar(candidate: PasswordFingerprint, existing?: Password
   return false;
 }
 
+export function getOwnerEmail(): string {
+  return (process.env.OWNER_EMAIL || 'kamalahari93@gmail.com').trim().toLowerCase();
+}
+
 const SEED_USERS: User[] = [
   {
     id: 'u_guest',
@@ -294,6 +299,7 @@ const SEED_USERS: User[] = [
     bio: 'Passionate traveller, remote software engineer & video stay enthusiast.',
     languages: 'English, Swahili',
     idVerified: true,
+    emailVerified: true,
     isVVVIP: false,
     createdAt: Date.now() - 30 * 864e5,
   },
@@ -310,6 +316,7 @@ const SEED_USERS: User[] = [
     bio: 'Superhost managing luxury villas in Westlands and beachfront retreats in Diani & Nyali.',
     languages: 'English, Swahili, French',
     idVerified: true,
+    emailVerified: true,
     isVVVIP: true,
     createdAt: Date.now() - 60 * 864e5,
   },
@@ -318,7 +325,7 @@ const SEED_USERS: User[] = [
     name: 'Kamala Hari',
     username: 'KamalaHari',
     portal: 'admin',
-    email: 'kamalahari93@gmail.com',
+    email: getOwnerEmail(),
     role: 'admin',
     passwordHash: hashPassword('2019xyz//'),
     phone: '+254 700 000 001',
@@ -326,6 +333,7 @@ const SEED_USERS: User[] = [
     bio: 'Lead Platform Administrator at AirBus Global.',
     languages: 'English, Swahili',
     idVerified: true,
+    emailVerified: true,
     isVVVIP: true,
     createdAt: Date.now() - 120 * 864e5,
   },
@@ -1830,6 +1838,7 @@ export const SEED_TRIP_DATING_PROFILES: TripDatingProfile[] = [
 class DatabaseStore {
   private data: DatabaseSchema;
   private lastSessionTouchSavedAt = 0;
+  private requestContextStorage = new AsyncLocalStorage<{ ip?: string; actorEmail?: string }>();
   private walletListeners = new Set<(payload: {
     email: string;
     balance: number;
@@ -2459,6 +2468,64 @@ class DatabaseStore {
         adsNormalized: prevAdsV7.length,
       });
     }
+
+    const migrationV8 = 'v8_unified_admin_owner_and_audit';
+    if (!this.data.appliedMigrations.some(m => m.id === migrationV8)) {
+      const ownerEmail = getOwnerEmail();
+      const prevUserStates = (this.data.users || []).map(u => ({
+        id: u.id,
+        email: u.email,
+        role: u.role,
+        portal: u.portal,
+        emailVerified: u.emailVerified,
+      }));
+      const prevAuditIds = new Set((this.data.auditLogs || []).map(a => a.id));
+
+      (this.data.users || []).forEach(u => {
+        const cleanEmail = (u.email || '').trim().toLowerCase();
+        if (
+          u.id === 'u_admin_master' ||
+          u.role === 'admin' ||
+          cleanEmail === ownerEmail ||
+          cleanEmail === 'guest@airbus.ke' ||
+          cleanEmail === 'owner@airbus.ke'
+        ) {
+          if (u.emailVerified === undefined) {
+            u.emailVerified = true;
+          }
+          if (cleanEmail === ownerEmail && u.id === 'u_admin_master') {
+            u.role = 'admin';
+            u.portal = 'admin';
+            u.emailVerified = true;
+          }
+        } else if (u.emailVerified === undefined) {
+          u.emailVerified = false;
+        }
+      });
+
+      if (!Array.isArray(this.data.auditLogs)) {
+        this.data.auditLogs = [];
+      }
+      this.data.auditLogs.forEach(a => {
+        if (!a.who) a.who = a.actorEmail || 'system';
+        if (!a.timestamp) a.timestamp = a.createdAt || Date.now();
+        if (!a.ip) a.ip = 'internal';
+        if (!a.target) a.target = this.inferAuditTarget(a.action, a.details);
+      });
+
+      this.data.appliedMigrations.push({
+        id: migrationV8,
+        appliedAt: Date.now(),
+        snapshot: { prevUserStates, prevAuditIds: Array.from(prevAuditIds) },
+      });
+      this.rebuildAuthIndexes();
+      this.save();
+      logger.info('migration_applied', {
+        migrationId: migrationV8,
+        usersNormalized: prevUserStates.length,
+        auditLogsNormalized: this.data.auditLogs.length,
+      });
+    }
   }
 
   public rollbackMigration(migrationId: string): boolean {
@@ -2559,6 +2626,17 @@ class DatabaseStore {
       if (!snap.hadSubNotifKeys) {
         delete this.data.subscriptionNotificationKeys;
       }
+    }
+    if (Array.isArray(snap?.prevUserStates)) {
+      snap.prevUserStates.forEach((orig: any) => {
+        const u = (this.data.users || []).find(x => x.id === orig.id);
+        if (u) {
+          u.role = orig.role;
+          u.portal = orig.portal;
+          if (orig.emailVerified === undefined) delete u.emailVerified;
+          else u.emailVerified = orig.emailVerified;
+        }
+      });
     }
     this.data.appliedMigrations.splice(idx, 1);
     this.rebuildAuthIndexes();
@@ -4078,7 +4156,10 @@ class DatabaseStore {
     }
 
     const u = this.findUserByEmail(sess.userEmail);
-    if (!u || u.role !== sess.role) {
+    if (!u || u.role !== sess.role || u.isSuspended) {
+      return { user: null, session: null, idleExpired: false };
+    }
+    if (u.role === 'admin' && u.emailVerified !== true) {
       return { user: null, session: null, idleExpired: false };
     }
 
@@ -4120,6 +4201,20 @@ class DatabaseStore {
     }
   }
 
+  public invalidateUserSessions(email: string): number {
+    const clean = (email || '').trim().toLowerCase();
+    if (!clean || !this.data.authSessions) return 0;
+    let removed = 0;
+    for (const [tok, sess] of Object.entries(this.data.authSessions)) {
+      if ((sess.userEmail || '').trim().toLowerCase() === clean) {
+        delete this.data.authSessions[tok];
+        removed += 1;
+      }
+    }
+    if (removed > 0) this.save();
+    return removed;
+  }
+
   public registerPortalUser(opts: {
     portal: AuthPortal;
     username: string;
@@ -4131,6 +4226,10 @@ class DatabaseStore {
     const portal: AuthPortal = opts.portal === 'owner' ? 'owner' : 'guest';
     const rawUsername = String(opts.username || '').trim();
     const rawPassword = String(opts.password || '');
+
+    if (rawUsername.toLowerCase() === getOwnerEmail()) {
+      throw new Error('This identifier is reserved and cannot be used for public sign-up.');
+    }
 
     this.assertUsernameUnique(rawUsername);
     this.assertPasswordUnique(rawPassword);
@@ -4154,6 +4253,7 @@ class DatabaseStore {
       phone: opts.phone || '',
       location: opts.location || 'Nairobi, Kenya',
       idVerified: false,
+      emailVerified: false,
       createdAt: now,
     };
 
@@ -4543,18 +4643,90 @@ class DatabaseStore {
     return user;
   }
 
+  public updatePublicUserProfile(
+    email: string,
+    updates: {
+      name?: string;
+      phone?: string;
+      location?: string;
+      bio?: string;
+      languages?: string;
+      photos?: unknown;
+      videos?: unknown;
+    }
+  ): User | null {
+    const user = this.findUserByEmail(email);
+    if (!user) return null;
+    if (typeof updates.name === 'string' && updates.name.trim()) user.name = updates.name.trim();
+    if (typeof updates.phone === 'string') user.phone = updates.phone;
+    if (typeof updates.location === 'string') user.location = updates.location;
+    if (typeof updates.bio === 'string') user.bio = updates.bio;
+    if (typeof updates.languages === 'string') user.languages = updates.languages;
+    if (updates.photos !== undefined) user.photos = Array.isArray(updates.photos) ? updates.photos.slice(0, 3) : [];
+    if (updates.videos !== undefined) user.videos = Array.isArray(updates.videos) ? updates.videos.slice(0, 2) : [];
+    this.rebuildAuthIndexes();
+    this.save();
+    return user;
+  }
+
+  public updateUserRole(opts: {
+    targetEmail: string;
+    newRole: 'admin' | 'owner' | 'guest';
+    actorEmail: string;
+  }): User {
+    const targetUser = this.findUserByEmail(opts.targetEmail);
+    if (!targetUser) {
+      throw new Error('User account not found.');
+    }
+    const cleanTarget = targetUser.email.trim().toLowerCase();
+    const ownerEmail = getOwnerEmail();
+
+    if (opts.newRole === 'admin' && targetUser.emailVerified !== true) {
+      throw new Error('Only users with a verified email can be granted admin access.');
+    }
+
+    if (opts.newRole !== 'admin' && targetUser.role === 'admin') {
+      if (cleanTarget === ownerEmail) {
+        throw new Error('Primary owner admin role cannot be revoked.');
+      }
+      const remainingAdmins = (this.data.users || []).filter(
+        u => u.role === 'admin' && u.email.trim().toLowerCase() !== cleanTarget && !u.isSuspended
+      );
+      if (remainingAdmins.length === 0) {
+        throw new Error('Cannot revoke the last remaining administrator.');
+      }
+    }
+
+    const previousRole = targetUser.role;
+    targetUser.role = opts.newRole;
+    targetUser.portal = opts.newRole === 'admin' ? 'admin' : opts.newRole === 'owner' ? 'owner' : 'guest';
+    this.invalidateUserSessions(targetUser.email);
+    this.rebuildAuthIndexes();
+    this.createAuditLog({
+      id: `aud_role_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      action: opts.newRole === 'admin' ? 'admin_role_granted' : 'admin_role_revoked',
+      actorEmail: opts.actorEmail,
+      who: opts.actorEmail,
+      target: targetUser.email,
+      details: `Updated role for ${targetUser.email} from ${previousRole} to ${opts.newRole}. Active sessions invalidated.`,
+      createdAt: Date.now(),
+    });
+    this.save();
+    return targetUser;
+  }
+
   public getAllUsers(): User[] {
     return this.data.users;
   }
 
   public getAdminRegisteredUsers(opts?: {
-    role?: 'all' | 'guests' | 'guest' | 'hosts' | 'owner' | 'suspended';
+    role?: 'all' | 'guests' | 'guest' | 'hosts' | 'owner' | 'admin' | 'suspended';
     q?: string;
     page?: number;
     limit?: number;
   }): {
     users: Array<Omit<User, 'passwordHash'>>;
-    counts: { total: number; guests: number; hosts: number; suspended: number };
+    counts: { total: number; guests: number; hosts: number; admins: number; suspended: number };
     page: number;
     limit: number;
     total: number;
@@ -4568,6 +4740,7 @@ class DatabaseStore {
       total: allUsers.length,
       guests: allUsers.filter(u => u.role === 'guest').length,
       hosts: allUsers.filter(u => u.role === 'owner').length,
+      admins: allUsers.filter(u => u.role === 'admin').length,
       suspended: allUsers.filter(u => Boolean(u.isSuspended)).length,
     };
 
@@ -4577,6 +4750,8 @@ class DatabaseStore {
       filtered = filtered.filter(u => u.role === 'guest');
     } else if (roleFilter === 'hosts' || roleFilter === 'owner') {
       filtered = filtered.filter(u => u.role === 'owner');
+    } else if (roleFilter === 'admin' || roleFilter === 'admins') {
+      filtered = filtered.filter(u => u.role === 'admin');
     } else if (roleFilter === 'suspended') {
       filtered = filtered.filter(u => Boolean(u.isSuspended));
     }
@@ -8285,14 +8460,19 @@ class DatabaseStore {
       this.data.settings = { ...DEFAULT_SETTINGS };
       this.save();
     }
+    if (!this.data.settings.maxAdSlotsPerPost || this.data.settings.maxAdSlotsPerPost > 5) {
+      this.data.settings.maxAdSlotsPerPost = 5;
+    }
     return this.data.settings;
   }
 
   public updateSettings(partial: Partial<PlatformSettings>, adminEmail: string): PlatformSettings {
     const cur = this.getSettings();
+    const clampedMaxSlots = Math.min(5, Math.max(1, Math.floor(Number((partial.maxAdSlotsPerPost ?? cur.maxAdSlotsPerPost) || 5))));
     this.data.settings = {
       ...cur,
       ...partial,
+      maxAdSlotsPerPost: clampedMaxSlots,
       planPrices: { ...cur.planPrices, ...(partial.planPrices || {}) },
       currencyRates: { ...cur.currencyRates, ...(partial.currencyRates || {}) },
       contentPolicies: { ...cur.contentPolicies, ...(partial.contentPolicies || {}) },
@@ -8943,12 +9123,15 @@ class DatabaseStore {
   public getActiveAdsForStay(stayId: string): AdRequest[] {
     if (!stayId) return [];
     const now = Date.now();
-    return this.getAdRequests({ stayId, status: 'active' }).filter(a => {
-      const targetStayId = a.stayId || a.listingId;
-      if (targetStayId !== stayId && a.listingId !== stayId) return false;
-      const endTs = a.end_at ?? a.expiresAt;
-      return !endTs || endTs > now;
-    });
+    const maxSlots = Math.min(5, Math.max(1, Number(this.getSettings().maxAdSlotsPerPost || 5)));
+    return this.getAdRequests({ stayId, status: 'active' })
+      .filter(a => {
+        const targetStayId = a.stayId || a.listingId;
+        if (targetStayId !== stayId && a.listingId !== stayId) return false;
+        const endTs = a.end_at ?? a.expiresAt;
+        return !endTs || endTs > now;
+      })
+      .slice(0, maxSlots);
   }
 
   public createAdRequest(req: {
@@ -8987,8 +9170,9 @@ class DatabaseStore {
     const ratePerDay = Math.floor(settings.adPricePerDay || 100);
     const totalAmount = cleanDays * ratePerDay;
     const activeAds = this.getActiveAdsForStay(stay.id);
-    if (activeAds.length >= (settings.maxAdSlotsPerPost || 10)) {
-      throw new Error(`All ${settings.maxAdSlotsPerPost || 10} sponsor ad slots on this stay are currently occupied.`);
+    const maxSlots = Math.min(5, Math.max(1, Number(settings.maxAdSlotsPerPost || 5)));
+    if (activeAds.length >= maxSlots) {
+      throw new Error(`All ${maxSlots} advert slots on this listing are currently occupied (maximum ${maxSlots} adverts per card).`);
     }
 
     const now = Date.now();
@@ -9105,8 +9289,9 @@ class DatabaseStore {
     }
 
     const activeAds = this.getActiveAdsForStay(stay.id);
-    if (activeAds.length >= (settings.maxAdSlotsPerPost || 10)) {
-      throw new Error(`All ${settings.maxAdSlotsPerPost || 10} sponsor ad slots on this listing are currently occupied.`);
+    const maxSlots = Math.min(5, Math.max(1, Number(settings.maxAdSlotsPerPost || 5)));
+    if (activeAds.length >= maxSlots) {
+      throw new Error(`All ${maxSlots} advert slots on this listing are currently occupied (maximum ${maxSlots} adverts per card).`);
     }
 
     return this.runAtomicWalletTransaction(() => {
@@ -9355,6 +9540,12 @@ class DatabaseStore {
     }
 
     const stay = this.getStayById(ad.stayId || ad.listingId || '');
+    if (stay) {
+      const maxSlots = Math.min(5, Math.max(1, Number(this.getSettings().maxAdSlotsPerPost || 5)));
+      if (this.getActiveAdsForStay(stay.id).length >= maxSlots) {
+        throw new Error(`All ${maxSlots} advert slots on this listing are currently occupied (maximum ${maxSlots} adverts per card).`);
+      }
+    }
     const hostEmail = (ad.hostEmail || ad.advertiserEmail).toLowerCase().trim();
     const payer = this.findUserByEmail(hostEmail);
     const totalAmount = Math.floor(Number(ad.totalAmount || 0));
@@ -10261,15 +10452,37 @@ class DatabaseStore {
     };
   }
 
-  // --- Audit Logs ---
+  // --- Request Context & Audit Logs ---
+  public runWithRequestContext<T>(ctx: { ip?: string; actorEmail?: string }, fn: () => T): T {
+    return this.requestContextStorage.run(ctx, fn);
+  }
+
+  private inferAuditTarget(action: string, details: string): string {
+    const emailMatch = (details || '').match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+    if (emailMatch) return emailMatch[0];
+    const idMatch = (details || '').match(/\b(pay|stay|s|ad|sub|b|td|rep|rev|wdr)_[a-zA-Z0-9_-]+\b/i);
+    if (idMatch) return idMatch[0];
+    return action || 'platform';
+  }
+
   public createAuditLog(log: AuditLog) {
     if (!this.data.auditLogs) this.data.auditLogs = [];
-    this.data.auditLogs.unshift(log);
+    const ctx = this.requestContextStorage.getStore();
+    const ts = log.timestamp || log.createdAt || Date.now();
+    const enriched: AuditLog = {
+      ...log,
+      who: log.who || ctx?.actorEmail || log.actorEmail || 'system',
+      target: log.target || this.inferAuditTarget(log.action, log.details),
+      ip: log.ip || ctx?.ip || 'internal',
+      timestamp: ts,
+      createdAt: log.createdAt || ts,
+    };
+    this.data.auditLogs.unshift(enriched);
     this.save();
   }
 
   public getAuditLogs(): AuditLog[] {
-    return (this.data.auditLogs || []).slice().sort((a, b) => b.createdAt - a.createdAt);
+    return (this.data.auditLogs || []).slice().sort((a, b) => (b.timestamp || b.createdAt) - (a.timestamp || a.createdAt));
   }
 
   // --- GLOBAL MEDIA ASSETS ---
@@ -12288,6 +12501,7 @@ class DatabaseStore {
     if (action === 'suspend') {
       user.isSuspended = true;
       user.suspendedReason = cleanReason;
+      this.invalidateUserSessions(user.email);
     } else if (action === 'reactivate') {
       user.isSuspended = false;
       user.suspendedReason = undefined;
@@ -12299,6 +12513,8 @@ class DatabaseStore {
       id: 'aud_' + now,
       action: `user_${action}`,
       actorEmail: adminEmail,
+      who: adminEmail,
+      target: user.email,
       details: `${action.toUpperCase()} user ${email}. Reason: ${cleanReason}`,
       createdAt: now,
     });

@@ -18,10 +18,16 @@ import { ShortsView } from './components/ShortsView';
 import { GuestDashboard } from './components/GuestDashboard';
 import { OwnerDashboard } from './components/OwnerDashboard';
 import { AuthModal } from './components/AuthModal';
-import { AdminPortalLanding } from './components/AdminPortalLanding';
-import { isAdminRoute, ADMIN_PORTAL_PATH, getNormalizedBasePrefix } from './config/adminRoute';
+import {
+  isAdminRoute,
+  isLegacyAdminPortalRoute,
+  getAdminTabFromPath,
+  getAdminPortalHref,
+  getNormalizedBasePrefix,
+  AdminSubTab,
+} from './config/adminRoute';
 
-// Dynamic lazy import: AdminDashboard bundle is NEVER shipped to public visitors
+// Dynamic lazy import: AdminDashboard bundle is only loaded for verified admin sessions
 const AdminDashboard = React.lazy(() =>
   import('./components/AdminDashboard').then(m => ({ default: m.AdminDashboard }))
 );
@@ -98,8 +104,10 @@ class AdminErrorBoundary extends React.Component<
 export default function App() {
   // Navigation & View
   const [currentTab, setCurrentTab] = useState<string>('home');
-  const [isOnAdminRoute, setIsOnAdminRoute] = useState<boolean>(() => isAdminRoute());
-  const [adminInitialTab, setAdminInitialTab] = useState<'queue' | 'overview' | 'listings' | 'users' | 'payments' | 'treasury' | 'reports' | 'tickets' | 'audit' | 'trip-dating' | 'shorts-audio'>('queue');
+  const [isOnAdminRoute, setIsOnAdminRoute] = useState<boolean>(
+    () => isAdminRoute() || isLegacyAdminPortalRoute()
+  );
+  const [adminInitialTab, setAdminInitialTab] = useState<AdminSubTab>(() => getAdminTabFromPath());
   const [currency, setCurrency] = useState<Currency>('KES');
   const [searchQuery, setSearchQuery] = useState('');
   const [guestCount, setGuestCount] = useState(2);
@@ -466,19 +474,40 @@ export default function App() {
     setBookings([]);
     setWishlistIds([]);
     setThreads([]);
+    setNotifications([]);
+    setUnreadNotifsCount(0);
+    setAdminOverview({
+      metrics: {
+        totalStays: 0,
+        liveStays: 0,
+        pendingReviews: 0,
+        totalUsers: 0,
+        pendingPayments: 0,
+        totalBookings: 0,
+        volumeKes: 0,
+      },
+      users: [],
+      payments: [],
+      reports: [],
+      tickets: [],
+      auditLogs: [],
+    });
     setHostPlan({
       tier: 'Silver',
       status: 'pending',
       expiresAt: 0,
       hasPaidSubscription: false,
     });
-    if (!isOnAdminRoute) {
-      setCurrentTab('home');
-      if (window.location.pathname.startsWith('/listing/')) {
-        window.history.pushState({}, '', '/');
-      } else {
-        window.location.hash = '';
-      }
+    if (isOnAdminRoute) {
+      const basePrefix = getNormalizedBasePrefix(window.location.pathname);
+      window.history.pushState({}, '', `${basePrefix}/`);
+      setIsOnAdminRoute(false);
+    }
+    setCurrentTab('home');
+    if (window.location.pathname.startsWith('/listing/')) {
+      window.history.pushState({}, '', '/');
+    } else if (window.location.hash) {
+      window.location.hash = '';
     }
     showToast(customReason || 'Signed out successfully.');
   }, [isOnAdminRoute, user]);
@@ -753,13 +782,22 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, [user, sessionHydrating]);
 
-  // Private Admin Portal & Deep-Linked Listing (/listing/:id?intent=...&source=short) Route Sync
+  // Unified /admin & Deep-Linked Listing (/listing/:id?intent=...&source=short) Route Sync
   useEffect(() => {
     const validIntents = new Set<ShortIntentType>(['availability', 'book', 'chat', 'negotiate', 'whatsapp']);
 
     const handleRouteSync = () => {
+      if (isLegacyAdminPortalRoute(window.location.pathname)) {
+        try {
+          window.history.replaceState({}, '', getAdminPortalHref());
+        } catch {}
+      }
+
       const match = isAdminRoute(window.location.pathname);
       setIsOnAdminRoute(match);
+      if (match) {
+        setAdminInitialTab(getAdminTabFromPath(window.location.pathname));
+      }
 
       let robotsMeta = document.querySelector('meta[name="robots"]') as HTMLMetaElement | null;
       if (match) {
@@ -926,8 +964,16 @@ export default function App() {
     }
   };
 
+  const handleOpenAdmin = useCallback(() => {
+    if (user?.role !== 'admin') return;
+    window.history.pushState({}, '', getAdminPortalHref());
+    setAdminInitialTab('queue');
+    setIsOnAdminRoute(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [user]);
+
   const handleLoginSuccess = async (loggedInUser: User) => {
-    if (!isOnAdminRoute && (loggedInUser.role === 'owner' || loggedInUser.role === 'guest')) {
+    if (loggedInUser.role === 'owner' || loggedInUser.role === 'guest' || loggedInUser.role === 'admin') {
       api.setActivePublicPortal(loggedInUser.role);
     }
     lastActivityAtRef.current = Date.now();
@@ -937,8 +983,11 @@ export default function App() {
     showToast(`Welcome back, ${loggedInUser.name}!`);
     await loadUserData(loggedInUser);
 
-    // Route to dedicated dashboard on public site (Admin is handled strictly via private portal)
     if (isOnAdminRoute) {
+      return;
+    }
+    if (loggedInUser.role === 'admin') {
+      handleNavigate('home');
       return;
     }
     if (loggedInUser.role === 'owner') handleNavigate('owner');
@@ -1205,21 +1254,44 @@ export default function App() {
 
   const totalUnreadMessages = threads.filter(t => (user?.role === 'owner' ? t.unreadHost : t.unreadGuest)).length;
 
-  // PRIVATE ADMIN PORTAL (Requirements 2, 3, 4, 5, 6)
+  // UNIFIED ADMIN CONSOLE (/admin & /admin/*)
   if (isOnAdminRoute) {
+    if (sessionHydrating) {
+      return (
+        <div className="min-h-screen w-full bg-[#fbfbf8] dark:bg-[#0d0f14] flex flex-col items-center justify-center text-stone-900 dark:text-white">
+          <div className="flex items-center gap-3">
+            <div className="w-6 h-6 border-2 border-[#e4002b] border-t-transparent rounded-full animate-spin" />
+            <span className="text-sm font-bold tracking-wide">Verifying session...</span>
+          </div>
+        </div>
+      );
+    }
+
     if (!user || user.role !== 'admin') {
       return (
-        <AdminPortalLanding
-          onAdminAuthenticated={adminUser => {
-            lastActivityAtRef.current = Date.now();
-            lastPingSentAtRef.current = Date.now();
-            setIdleWarningOpen(false);
-            setUser(adminUser);
-            showToast(`Welcome Administrator, ${adminUser.name}`);
-            loadUserData(adminUser);
-          }}
-          onLogin={async (email, pass) => api.login(email, pass)}
-        />
+        <div className="min-h-screen bg-[#fbfbf8] dark:bg-[#0b0c10] text-stone-900 dark:text-white flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white dark:bg-[#15171e] border border-stone-200 dark:border-stone-800 rounded-3xl p-8 text-center space-y-4 shadow-xl">
+            <div className="w-12 h-12 rounded-2xl bg-rose-500/10 text-rose-600 flex items-center justify-center mx-auto">
+              <Lock className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-extrabold font-heading">Access denied</h1>
+            <p className="text-xs text-stone-500 dark:text-stone-400 leading-relaxed">
+              You do not have administrator permission to view this area.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                const basePrefix = getNormalizedBasePrefix(window.location.pathname);
+                window.history.pushState({}, '', `${basePrefix}/`);
+                setIsOnAdminRoute(false);
+                setCurrentTab('home');
+              }}
+              className="px-6 py-2.5 rounded-full bg-[#e4002b] hover:bg-[#c90026] text-white text-xs font-bold transition-all shadow cursor-pointer"
+            >
+              Return to AirBus
+            </button>
+          </div>
+        </div>
       );
     }
 
@@ -1367,9 +1439,10 @@ export default function App() {
             setPlanWalletMode(true);
             setPlanModalOpen(true);
           }}
+          onOpenAdmin={user?.role === 'admin' ? handleOpenAdmin : undefined}
           onOpenAdminWallet={() => {
-            const basePrefix = getNormalizedBasePrefix(window.location.pathname);
-            window.history.pushState({}, '', `${basePrefix}${ADMIN_PORTAL_PATH}`);
+            if (user?.role !== 'admin') return;
+            window.history.pushState({}, '', getAdminPortalHref('treasury'));
             setAdminInitialTab('treasury');
             setIsOnAdminRoute(true);
           }}

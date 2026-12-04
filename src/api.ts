@@ -308,10 +308,7 @@ export const api = {
   },
 
   getActivePortalSlot(endpoint?: string): PortalSlot {
-    if (
-      endpoint &&
-      (endpoint.startsWith('/api/admin') || endpoint.startsWith('/api/admin-portal'))
-    ) {
+    if (endpoint && endpoint.startsWith('/api/admin')) {
       return 'admin';
     }
     if (typeof window !== 'undefined' && isAdminRoute(window.location.pathname)) {
@@ -319,15 +316,18 @@ export const api = {
     }
     try {
       const saved = localStorage.getItem(ACTIVE_PUBLIC_PORTAL_KEY);
-      if (saved === 'owner' || saved === 'guest') return saved;
+      if (saved === 'owner' || saved === 'guest' || saved === 'admin') return saved;
     } catch {}
     if (typeof window !== 'undefined') {
       const h = window.location.hash.slice(1);
       if (h === 'owner' || h === 'host') return 'owner';
       if (h === 'guest') return 'guest';
     }
-    // Fallback if only one public role token exists cleanly
+    // Fallback if only one role token exists cleanly
     try {
+      if (localStorage.getItem(TOKEN_KEYS.admin) && !localStorage.getItem(TOKEN_KEYS.guest) && !localStorage.getItem(TOKEN_KEYS.owner)) {
+        return 'admin';
+      }
       if (localStorage.getItem(TOKEN_KEYS.owner) && !localStorage.getItem(TOKEN_KEYS.guest)) {
         return 'owner';
       }
@@ -335,7 +335,7 @@ export const api = {
     return 'guest';
   },
 
-  setActivePublicPortal(portal: 'guest' | 'owner') {
+  setActivePublicPortal(portal: PortalSlot) {
     try {
       localStorage.setItem(ACTIVE_PUBLIC_PORTAL_KEY, portal);
     } catch {}
@@ -361,11 +361,12 @@ export const api = {
     try {
       if (token) {
         localStorage.setItem(TOKEN_KEYS[resolvedSlot], token);
-        if (resolvedSlot === 'guest' || resolvedSlot === 'owner') {
-          localStorage.setItem(ACTIVE_PUBLIC_PORTAL_KEY, resolvedSlot);
-        }
+        localStorage.setItem(ACTIVE_PUBLIC_PORTAL_KEY, resolvedSlot);
       } else {
         localStorage.removeItem(TOKEN_KEYS[resolvedSlot]);
+        if (localStorage.getItem(ACTIVE_PUBLIC_PORTAL_KEY) === resolvedSlot) {
+          localStorage.removeItem(ACTIVE_PUBLIC_PORTAL_KEY);
+        }
         const legacy = localStorage.getItem(LEGACY_TOKEN_KEY);
         if (legacy && legacy.startsWith(`sess_${resolvedSlot}_`)) {
           localStorage.removeItem(LEGACY_TOKEN_KEY);
@@ -530,7 +531,7 @@ export const api = {
         settings: {
           adPricePerDay: 100,
           adPlatformFeePercent: 30,
-          maxAdSlotsPerPost: 10,
+          maxAdSlotsPerPost: 5,
           referralCommissionPercent: 10,
           referralDurationDays: 365,
           minWithdrawalKes: 500,
@@ -704,27 +705,6 @@ export const api = {
     });
   },
 
-  // Admin Portal Private Methods
-  async getAdminPortalStatus(): Promise<{ hasAdmin: boolean; canRegisterAdmin: boolean }> {
-    return this.request<{ hasAdmin: boolean; canRegisterAdmin: boolean }>('/api/admin-portal/status');
-  },
-
-  async setupAdminAccount(data: {
-    name: string;
-    email: string;
-    password: string;
-    setupKey: string;
-    phone?: string;
-    location?: string;
-  }): Promise<{ user: User; token: string; message: string }> {
-    const res = await this.request<{ user: User; token: string; message: string }>('/api/admin-portal/setup', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
-    this.setToken(res.token, 'admin');
-    return res;
-  },
-
   async changeAdminCredentials(data: {
     currentPassword: string;
     newPassword?: string;
@@ -733,6 +713,7 @@ export const api = {
   }): Promise<{ user: User; token: string; message: string }> {
     const res = await this.request<{ user: User; token: string; message: string }>('/api/admin/change-credentials', {
       method: 'POST',
+      portalSlot: 'admin',
       body: JSON.stringify(data),
     });
     if (res.token) {
@@ -766,21 +747,6 @@ export const api = {
     }>('/api/admin/factory-reset', {
       method: 'POST',
       portalSlot: 'admin',
-      body: JSON.stringify(data),
-    });
-    if (res.token) {
-      this.setToken(res.token, 'admin');
-    }
-    return res;
-  },
-
-  async resetAdminPassword(data: {
-    email: string;
-    setupKey: string;
-    newPassword: string;
-  }): Promise<{ user: User; token: string; message: string }> {
-    const res = await this.request<{ user: User; token: string; message: string }>('/api/admin-portal/reset-password', {
-      method: 'POST',
       body: JSON.stringify(data),
     });
     if (res.token) {
@@ -1699,6 +1665,20 @@ export const api = {
     });
   },
 
+  async translateBatch(payload: {
+    targetLanguage: string;
+    texts: string[];
+  }): Promise<{
+    language: string;
+    translations: Record<string, string>;
+    engine?: string;
+  }> {
+    return this.request('/api/translate/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   async getMusicTracks(params?: { query?: string; genre?: string; page?: number; limit?: number }): Promise<{
     tracks: any[];
     total: number;
@@ -1886,6 +1866,15 @@ export const api = {
   async verifyUser(email: string): Promise<{ user: User }> {
     return this.request(`/api/admin/users/${encodeURIComponent(email)}/verify`, {
       method: 'POST',
+      portalSlot: 'admin',
+    });
+  },
+
+  async updateUserAdminRole(email: string, role: 'admin' | 'owner' | 'guest'): Promise<{ user: User }> {
+    return this.request(`/api/admin/users/${encodeURIComponent(email)}/role`, {
+      method: 'POST',
+      portalSlot: 'admin',
+      body: JSON.stringify({ role }),
     });
   },
 

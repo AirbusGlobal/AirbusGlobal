@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
-import { db, hashPassword, verifyPassword, PLANS, SESSION_IDLE_TIMEOUT_MS, validatePasswordStrength } from './src/server/db';
+import { db, getOwnerEmail, hashPassword, verifyPassword, PLANS, SESSION_IDLE_TIMEOUT_MS, validatePasswordStrength } from './src/server/db';
 import { User, Stay, StayCategory, Booking, ChatThread, ChatMessage, PaymentRecordType, PaymentRecordMethod, ShortIntentType } from './src/types';
 import { audioLibraryService } from './src/server/services/audioLibraryService';
 import { CHUNK_UPLOADS_DIR, mediaProcessingService, VIDEOS_OUTPUT_DIR } from './src/server/services/mediaProcessingService';
@@ -13,7 +13,7 @@ import { shortJobQueue } from './src/server/services/shortJobQueue';
 import { SHORTS_TIER_CONFIG, AUDIO_UPLOAD_CONFIG } from './src/config/shortsTierConfig';
 import { apiRateLimiter, logger, opsMetrics, requestIdMiddleware, walletMutex } from './src/server/services/ops';
 import { MPESA_CONFIG, PaymentStatus, normalizePaymentStatus } from './src/shared/paymentConstants';
-import { isEnglishLanguage, resolveLanguageMeta, translateStayFieldsFree } from './src/server/services/translationService';
+import { isEnglishLanguage, resolveLanguageMeta, translateStayFieldsFree, translateTextsBatchFree } from './src/server/services/translationService';
 
 dotenv.config();
 
@@ -171,6 +171,32 @@ if (process.env.GEMINI_API_KEY) {
   }
 }
 
+function extractClientIp(req: express.Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+// Propagate client IP to db audit logs via AsyncLocalStorage
+app.use((req, _res, next) => {
+  db.runWithRequestContext({ ip: extractClientIp(req) }, () => next());
+});
+
+// Enforce X-Robots-Tag: noindex, nofollow on all admin, legacy portal, and /api/admin paths
+app.use((req, res, next) => {
+  const p = (req.path || '').toLowerCase();
+  if (
+    /^\/(?:airbusglobal\/)?admin(?:\/|$)/i.test(p) ||
+    /^\/(?:airbusglobal\/)?admin-portal-k7x2q9(?:\/|$)/i.test(p) ||
+    p.startsWith('/api/admin')
+  ) {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  }
+  next();
+});
+
 // Auth helper from Bearer header or query token (for EventSource SSE)
 function extractAuthToken(req: express.Request): string {
   const authHeader = req.headers.authorization;
@@ -190,6 +216,10 @@ function getAuthUser(req: express.Request, options?: { touch?: boolean }): User 
 }
 
 function requireAdminUser(req: express.Request, res: express.Response): User | null {
+  const cached = (req as any).adminUser as User | undefined;
+  if (cached && cached.role === 'admin' && cached.emailVerified === true && !cached.isSuspended) {
+    return cached;
+  }
   const token = extractAuthToken(req);
   if (!token) {
     res.status(401).json({ error: 'Admin authentication required.', code: 'UNAUTHENTICATED' });
@@ -205,12 +235,40 @@ function requireAdminUser(req: express.Request, res: express.Response): User | n
     });
     return null;
   }
-  if (state.user.role !== 'admin') {
+  if (state.user.isSuspended) {
+    res.status(403).json({ error: 'Account is suspended.' });
+    return null;
+  }
+  if (state.user.role !== 'admin' || state.user.emailVerified !== true) {
     res.status(403).json({ error: 'Admin access required.' });
     return null;
   }
+  (req as any).adminUser = state.user;
   return state.user;
 }
+
+// Reusable Express middleware protecting every admin endpoint
+function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  return db.runWithRequestContext({ ip: extractClientIp(req), actorEmail: user.email }, () => next());
+}
+
+const ADMIN_RATE_LIMIT_MAX = Math.max(10, Number(process.env.ADMIN_RATE_LIMIT_MAX) || 300);
+function adminRateLimitMiddleware(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const ip = extractClientIp(req);
+  const rl = apiRateLimiter.check(`admin:${ip}`, ADMIN_RATE_LIMIT_MAX, 60_000);
+  if (!rl.allowed) {
+    return res.status(429).json({
+      error: `Too many administrative requests. Please try again in ${rl.retryAfterSec} seconds.`,
+      retryAfterSeconds: rl.retryAfterSec,
+    });
+  }
+  next();
+}
+
+// Protect all /api/admin* routes uniformly with rate limiting + verified admin RBAC
+app.use('/api/admin', adminRateLimitMiddleware, requireAdmin);
 
 // In-Memory Rate Limiting Store
 interface RateLimitRecord {
@@ -218,7 +276,6 @@ interface RateLimitRecord {
   resetAt: number;
 }
 const loginRateLimitMap = new Map<string, RateLimitRecord>();
-const adminSetupRateLimitMap = new Map<string, RateLimitRecord>();
 
 function checkRateLimit(
   map: Map<string, RateLimitRecord>,
@@ -651,78 +708,39 @@ app.get('/robots.txt', (req, res) => {
     res.type('text/plain');
     return res.sendFile(robotsPath);
   }
-  res.type('text/plain').send('User-agent: *\nDisallow: /admin-portal-k7x2q9\nDisallow: /AirbusGlobal/admin-portal-k7x2q9\nAllow: /\n');
+  res
+    .type('text/plain')
+    .send(
+      'User-agent: *\nDisallow: /admin\nDisallow: /admin/\nDisallow: /admin-portal-k7x2q9\nDisallow: /AirbusGlobal/admin\nDisallow: /AirbusGlobal/admin-portal-k7x2q9\nAllow: /\n'
+    );
 });
 
-// Admin Portal Status (checks if single admin exists)
-app.get('/api/admin-portal/status', (req, res) => {
-  const hasAdmin = db.hasAdminAccount();
-  return res.json({
-    hasAdmin,
-    canRegisterAdmin: !hasAdmin,
-  });
-});
-
-// One-time Admin Registration on Private Portal
-app.post('/api/admin-portal/setup', (req, res) => {
-  try {
-    const clientIp = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || 'unknown';
-    const rateCheck = checkRateLimit(adminSetupRateLimitMap, `setup_${clientIp}`, 5, 15 * 60 * 1000);
-    if (!rateCheck.allowed) {
-      return res.status(429).json({
-        error: `Too many setup attempts. Please try again in ${rateCheck.retryAfterSeconds} seconds.`,
-      });
-    }
-
-    if (db.hasAdminAccount()) {
-      return res.status(403).json({
-        error: 'Admin registration is permanently closed. There is already a registered administrator.',
-      });
-    }
-
-    const { name, email, password, setupKey, phone, location } = req.body;
-    if (!name || !email || !password || !setupKey) {
-      return res.status(400).json({ error: 'Name, email, password, and setup key are required.' });
-    }
-
-    const expectedSetupKey = process.env.ADMIN_SETUP_KEY || 'airbus-setup-2026';
-    if (String(setupKey).trim() !== expectedSetupKey.trim()) {
-      return res.status(401).json({ error: 'Invalid admin setup key.' });
-    }
-
-    const pwErr = validatePasswordStrength(String(password));
-    if (pwErr) {
-      return res.status(400).json({ error: pwErr });
-    }
-
-    const newAdmin = db.registerSingleAdmin({
-      name: String(name).trim(),
-      email: String(email).trim().toLowerCase(),
-      passwordHash: hashPassword(String(password)),
-      phone,
-      location,
-    });
-
-    const { passwordHash, ...safeUser } = newAdmin as any;
-    const session = db.createAuthSession(newAdmin, 'admin');
-    return res.status(201).json({
-      message: 'Sole administrator account successfully created.',
-      user: safeUser,
-      token: session.token,
-    });
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to setup admin account.' });
+// Redirect legacy standalone admin URL /admin-portal-k7x2q9* to unified /admin
+app.get(
+  [
+    '/admin-portal-k7x2q9',
+    '/admin-portal-k7x2q9/*',
+    '/AirbusGlobal/admin-portal-k7x2q9',
+    '/AirbusGlobal/admin-portal-k7x2q9/*',
+  ],
+  (_req, res) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.redirect(302, '/admin');
   }
+);
+
+// Retired legacy admin-portal setup/reset endpoints (unified admin lives under /admin with verified session RBAC)
+app.all(['/api/admin-portal/status', '/api/admin-portal/setup', '/api/admin-portal/reset-password'], (_req, res) => {
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  return res.status(410).json({ error: 'Legacy admin portal endpoint has been retired.' });
 });
 
 // Change Admin Credentials (username, email, password) from inside dashboard
 app.post('/api/admin/change-credentials', (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
   try {
-    const user = getAuthUser(req);
-    if (!user || user.role !== 'admin') {
-      return res.status(403).json({ error: 'Admin access required.' });
-    }
-
     const { currentPassword, newPassword, newName, newEmail } = req.body;
     if (!currentPassword) {
       return res.status(400).json({ error: 'Current password is required to update credentials.' });
@@ -745,6 +763,16 @@ app.post('/api/admin/change-credentials', (req, res) => {
       }
     );
 
+    db.createAuditLog({
+      id: `aud_creds_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      action: 'admin_credentials_updated',
+      actorEmail: user.email,
+      who: user.email,
+      target: updated.email,
+      details: `Updated admin credentials for ${user.email}${newEmail ? ` (email -> ${updated.email})` : ''}.`,
+      createdAt: Date.now(),
+    });
+
     const { passwordHash, ...safeUser } = updated as any;
     const session = db.createAuthSession(updated, 'admin');
     return res.json({
@@ -754,47 +782,6 @@ app.post('/api/admin/change-credentials', (req, res) => {
     });
   } catch (err: any) {
     return res.status(400).json({ error: err.message || 'Failed to update admin credentials.' });
-  }
-});
-
-// Reset Admin Password (using admin email and secret setup key)
-app.post('/api/admin-portal/reset-password', (req, res) => {
-  try {
-    const clientIp = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || 'unknown';
-    const rateCheck = checkRateLimit(adminSetupRateLimitMap, `reset_${clientIp}`, 5, 15 * 60 * 1000);
-    if (!rateCheck.allowed) {
-      return res.status(429).json({
-        error: `Too many password reset attempts. Please try again in ${rateCheck.retryAfterSeconds} seconds.`,
-      });
-    }
-
-    const { email, setupKey, newPassword } = req.body;
-    if (!email || !setupKey || !newPassword) {
-      return res.status(400).json({ error: 'Admin email, setup key, and new password are required.' });
-    }
-
-    const expectedSetupKey = process.env.ADMIN_SETUP_KEY || 'airbus-setup-2026';
-    if (String(setupKey).trim() !== expectedSetupKey.trim()) {
-      return res.status(401).json({ error: 'Invalid admin setup key.' });
-    }
-
-    const resetPwErr = validatePasswordStrength(String(newPassword));
-    if (resetPwErr) {
-      return res.status(400).json({ error: resetPwErr });
-    }
-
-    const cleanEmail = String(email).trim().toLowerCase();
-    const updated = db.resetAdminPassword(cleanEmail, hashPassword(String(newPassword)));
-
-    const { passwordHash, ...safeUser } = updated as any;
-    const session = db.createAuthSession(updated, 'admin');
-    return res.json({
-      message: 'Admin password reset successfully.',
-      user: safeUser,
-      token: session.token,
-    });
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to reset admin password.' });
   }
 });
 
@@ -839,18 +826,27 @@ app.post('/api/admin/factory-reset', async (req, res) => {
   }
 });
 
-// Public Authentication (Isolated Guest & Host Portals; Never allows admin registration)
+// Public Authentication (Isolated Guest & Host Portals; Never allows admin or privilege-escalation fields)
 app.post('/api/auth/register', (req, res) => {
   try {
-    const { portal, role, username, name, password, phone, location, referredByCode } = req.body || {};
+    const { portal, role, emailVerified, email, username, name, password, phone, location, referredByCode } = req.body || {};
 
-    // Strict security: Public registration CANNOT create admin accounts!
-    if (role === 'admin' || portal === 'admin') {
-      return res.status(403).json({ error: 'Admin registration is not permitted through public sign-up.' });
+    // Strict security: Public registration CANNOT set admin role, emailVerified, or register owner email!
+    if (role === 'admin' || portal === 'admin' || emailVerified !== undefined) {
+      return res.status(403).json({ error: 'Admin registration or setting verification status is not permitted through public sign-up.' });
+    }
+    if (role !== undefined && role !== 'guest' && role !== 'owner') {
+      return res.status(403).json({ error: 'Invalid role specified for public registration.' });
+    }
+
+    const ownerEmail = getOwnerEmail();
+    const rawUsername = typeof username === 'string' ? username : typeof name === 'string' ? name : '';
+    const rawEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (rawUsername.trim().toLowerCase() === ownerEmail || rawEmail === ownerEmail) {
+      return res.status(403).json({ error: 'This identifier is reserved and cannot be used for public sign-up.' });
     }
 
     const chosenPortal = portal === 'owner' || role === 'owner' ? 'owner' : 'guest';
-    const rawUsername = typeof username === 'string' ? username : typeof name === 'string' ? name : '';
     const rawPassword = typeof password === 'string' ? password : '';
 
     if (!rawUsername.trim() || !rawPassword) {
@@ -883,8 +879,9 @@ app.post('/api/auth/register', (req, res) => {
 
 app.post('/api/auth/login', (req, res) => {
   try {
-    const clientIp = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || 'unknown';
-    const rateCheck = checkRateLimit(loginRateLimitMap, `login_${clientIp}`, 30, 15 * 60 * 1000);
+    const clientIp = extractClientIp(req);
+    const loginMax = Math.max(5, Number(process.env.LOGIN_RATE_LIMIT_MAX) || 30);
+    const rateCheck = checkRateLimit(loginRateLimitMap, `login_${clientIp}`, loginMax, 15 * 60 * 1000);
     if (!rateCheck.allowed) {
       return res.status(429).json({
         error: `Too many login attempts. Please try again in ${rateCheck.retryAfterSeconds} seconds.`,
@@ -924,19 +921,26 @@ app.post('/api/auth/login', (req, res) => {
       }
     }
 
-    // Admin portal login (via email + password ONLY for administrator accounts)
+    // Unified email + password login (supports verified admin, host, and guest accounts via main auth flow)
     if (!email || !password) {
-      return res.status(400).json({ error: 'Please choose Login to Guest or Login to Host.' });
+      return res.status(400).json({ error: 'Email and password are required.' });
     }
     const cleanEmail = String(email).trim().toLowerCase();
     const user = db.findUserByEmail(cleanEmail) as any;
-    if (!user || user.role !== 'admin' || !verifyPassword(String(password), user.passwordHash)) {
-      return res.status(401).json({ error: 'Invalid administrator email or password.' });
+    if (!user || !verifyPassword(String(password), user.passwordHash)) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    if (user.isSuspended) {
+      return res.status(403).json({ error: 'Account is suspended.' });
+    }
+    if (user.role === 'admin' && user.emailVerified !== true) {
+      return res.status(403).json({ error: 'Administrator email must be verified before signing in.' });
     }
     db.upgradeLegacyPasswordHashIfNeeded(user, String(password));
 
     loginRateLimitMap.delete(`login_${clientIp}`);
-    const session = db.createAuthSession(user, 'admin');
+    const sessionPortal = user.role === 'admin' ? 'admin' : user.role === 'owner' ? 'owner' : 'guest';
+    const session = db.createAuthSession(user, sessionPortal);
     const { passwordHash, ...safeUser } = user;
     return res.json({ user: safeUser, token: session.token });
   } catch (err: any) {
@@ -1051,15 +1055,25 @@ app.patch('/api/auth/profile', (req, res) => {
   if (!user) {
     return res.status(401).json({ error: 'Not authenticated' });
   }
-  const { name, phone, location, bio, languages, photos, videos } = req.body;
-  const updated = db.updateUser(user.email, {
-    name: name !== undefined ? name : user.name,
-    phone: phone !== undefined ? phone : user.phone,
-    location: location !== undefined ? location : user.location,
-    bio: bio !== undefined ? bio : user.bio,
-    languages: languages !== undefined ? languages : user.languages,
-    photos: photos !== undefined ? (Array.isArray(photos) ? photos.slice(0, 3) : []) : (user as any).photos,
-    videos: videos !== undefined ? (Array.isArray(videos) ? videos.slice(0, 2) : []) : (user as any).videos,
+  const body = req.body || {};
+  if (
+    body.role !== undefined ||
+    body.emailVerified !== undefined ||
+    body.portal !== undefined ||
+    body.idVerified !== undefined ||
+    body.isSuspended !== undefined
+  ) {
+    return res.status(403).json({ error: 'Restricted account fields cannot be modified through profile updates.' });
+  }
+  const { name, phone, location, bio, languages, photos, videos } = body;
+  const updated = db.updatePublicUserProfile(user.email, {
+    name,
+    phone,
+    location,
+    bio,
+    languages,
+    photos,
+    videos,
   }) as any;
   if (!updated) return res.status(404).json({ error: 'User not found' });
   const { passwordHash, ...safeUser } = updated;
@@ -1429,6 +1443,27 @@ app.post('/api/stays/:id/translate', async (req, res) => {
   } catch (err: any) {
     console.warn('airbus.ai translate error:', err);
     return res.status(500).json({ error: 'Failed to translate listing. Please try again.' });
+  }
+});
+
+// Global free-forever batch text translation for all cards, ads, reviews, comments & UI strings
+app.post('/api/translate/batch', async (req, res) => {
+  try {
+    const targetLanguage = String(req.body?.targetLanguage || '').trim();
+    if (!targetLanguage || targetLanguage.length > 80) {
+      return res.status(400).json({ error: 'Please enter a valid target language.' });
+    }
+    const rawTexts = Array.isArray(req.body?.texts) ? req.body.texts : [];
+    const texts = rawTexts
+      .filter((t: unknown) => typeof t === 'string')
+      .map((t: string) => t.slice(0, 2000))
+      .slice(0, 150);
+
+    const outcome = await translateTextsBatchFree(texts, targetLanguage);
+    return res.json(outcome);
+  } catch (err: any) {
+    console.warn('airbus.ai batch translate error:', err);
+    return res.status(500).json({ error: 'Failed to translate texts. Please try again.' });
   }
 });
 
@@ -3284,8 +3319,8 @@ app.get('/api/admin/users', (req, res) => {
   if (!user) return;
   const roleRaw = typeof req.query.role === 'string' ? req.query.role.toLowerCase() : 'all';
   const role = (
-    ['all', 'guests', 'guest', 'hosts', 'owner', 'suspended'].includes(roleRaw) ? roleRaw : 'all'
-  ) as 'all' | 'guests' | 'guest' | 'hosts' | 'owner' | 'suspended';
+    ['all', 'guests', 'guest', 'hosts', 'owner', 'admin', 'admins', 'suspended'].includes(roleRaw) ? roleRaw : 'all'
+  ) as 'all' | 'guests' | 'guest' | 'hosts' | 'owner' | 'admin' | 'suspended';
   const out = db.getAdminRegisteredUsers({
     role,
     q: typeof req.query.q === 'string' ? req.query.q : undefined,
@@ -3293,6 +3328,26 @@ app.get('/api/admin/users', (req, res) => {
     limit: req.query.limit ? Number(req.query.limit) : 20,
   });
   return res.json(out);
+});
+
+app.post('/api/admin/users/:email/role', (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  const { role } = req.body || {};
+  if (role !== 'admin' && role !== 'owner' && role !== 'guest') {
+    return res.status(400).json({ error: 'Role must be admin, owner, or guest.' });
+  }
+  try {
+    const updatedUser = db.updateUserRole({
+      targetEmail: decodeURIComponent(req.params.email),
+      newRole: role,
+      actorEmail: user.email,
+    });
+    const { passwordHash: _ph, ...safeUser } = updatedUser as any;
+    return res.json({ user: safeUser });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || 'Could not update user role.' });
+  }
 });
 
 app.post('/api/admin/users/:email/verify', (req, res) => {
@@ -3306,6 +3361,8 @@ app.post('/api/admin/users/:email/verify', (req, res) => {
     id: 'aud_' + Date.now(),
     action: 'id_verify_toggle',
     actorEmail: user.email,
+    who: user.email,
+    target: targetUser.email,
     details: `Toggled ID verification for ${targetUser.email} to ${targetUser.idVerified}`,
     createdAt: Date.now(),
   });
@@ -3567,14 +3624,15 @@ app.get('/api/admin/audit-logs', (req, res) => {
   return res.json({ logs, total: logs.length });
 });
 
-// 9. Live Updates Sync Polling (Real-Time sync without page reload)
+// 9. Live Updates Sync Polling (Real-Time sync without leaking admin queue metrics to non-admins)
 app.get('/api/live/updates', (req, res) => {
   const user = getAuthUser(req);
   const raw = db.getRaw();
-  const pendingPayments = (raw.paymentRecords || []).filter(p => p.status === 'pending').length;
-  const pendingStays = (raw.stays || []).filter(s => db.isStayPendingReview(s)).length;
-  const flaggedMedia = (raw.stays || []).filter(s => s.mediaModerationStatus === 'flagged').length;
-  const pendingReports = (raw.reports || []).filter(r => r.status === 'pending').length;
+  const isVerifiedAdmin = Boolean(user && user.role === 'admin' && user.emailVerified === true && !user.isSuspended);
+  const pendingPayments = isVerifiedAdmin ? (raw.paymentRecords || []).filter(p => p.status === 'pending').length : 0;
+  const pendingStays = isVerifiedAdmin ? (raw.stays || []).filter(s => db.isStayPendingReview(s)).length : 0;
+  const flaggedMedia = isVerifiedAdmin ? (raw.stays || []).filter(s => s.mediaModerationStatus === 'flagged').length : 0;
+  const pendingReports = isVerifiedAdmin ? (raw.reports || []).filter(r => r.status === 'pending').length : 0;
   const unreadNotifs = user ? (raw.notifications || []).filter(n => n.userEmail?.toLowerCase() === user.email.toLowerCase() && !n.read).length : 0;
 
   return res.json({
@@ -3707,11 +3765,9 @@ app.get('/api/settings', (req, res) => {
   return res.json({ settings: db.getSettings() });
 });
 
-app.patch('/api/settings', (req, res) => {
-  const user = getAuthUser(req);
-  if (!user || user.role !== 'admin') {
-    return res.status(403).json({ error: 'Admin access required to modify platform settings.' });
-  }
+app.patch('/api/settings', adminRateLimitMiddleware, requireAdmin, (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
   try {
     const updated = db.updateSettings(req.body, user.email);
     return res.json({ settings: updated });
@@ -4008,11 +4064,9 @@ app.post('/api/posts', (req, res) => {
   }
 });
 
-app.post('/api/posts/:id/moderate', (req, res) => {
-  const user = getAuthUser(req);
-  if (!user || user.role !== 'admin') {
-    return res.status(403).json({ error: 'Admin access required.' });
-  }
+app.post('/api/posts/:id/moderate', adminRateLimitMiddleware, requireAdmin, (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
   const { status, reason } = req.body;
   if (!['approved', 'rejected', 'removed'].includes(status)) {
     return res.status(400).json({ error: 'Status must be approved, rejected, or removed.' });
@@ -4388,7 +4442,7 @@ app.post('/api/shorts/:id/analytics', (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
-// ADVERTS & 10 SLOTS SPONSORSHIPS
+// ADVERTS & 5-SLOT SPONSORSHIPS
 // -----------------------------------------------------------------------------
 app.get('/api/ads', (req, res) => {
   const viewer = getAuthUser(req);
@@ -4426,7 +4480,7 @@ app.post('/api/ads', async (req, res) => {
   } = req.body || {};
 
   if (paymentMethod && paymentMethod !== 'wallet') {
-    return res.status(400).json({ error: 'Adverts are billed strictly from your AirBus Wallet.' });
+    return res.status(400).json({ error: 'Adverts are billed directly from your personal wallet.' });
   }
   if (!stayId || !String(title || '').trim()) {
     return res.status(400).json({ error: 'Listing selection and advert headline title are required.' });
@@ -4496,12 +4550,9 @@ app.post('/api/ads', async (req, res) => {
   }
 });
 
-app.post('/api/ads/:id/approve', async (req, res) => {
-  const user = getAuthUser(req);
-  if (!user) return res.status(401).json({ error: 'Authentication required.' });
-  if (user.role !== 'admin') {
-    return res.status(403).json({ error: 'Admin access required.' });
-  }
+app.post('/api/ads/:id/approve', adminRateLimitMiddleware, requireAdmin, async (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
   const existing = db.getAdRequests().find(a => a.id === req.params.id);
   if (!existing) {
     return res.status(404).json({ error: 'Ad request not found.' });
@@ -4522,12 +4573,9 @@ app.post('/api/ads/:id/approve', async (req, res) => {
   }
 });
 
-app.post('/api/ads/:id/reject', (req, res) => {
-  const user = getAuthUser(req);
-  if (!user) return res.status(401).json({ error: 'Authentication required.' });
-  if (user.role !== 'admin') {
-    return res.status(403).json({ error: 'Admin access required.' });
-  }
+app.post('/api/ads/:id/reject', adminRateLimitMiddleware, requireAdmin, (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
   const { reason } = req.body || {};
   try {
     const result = db.rejectAdRequest(req.params.id, user.email, reason);

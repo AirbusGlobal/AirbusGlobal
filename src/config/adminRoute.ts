@@ -1,28 +1,85 @@
 /**
- * Private Admin Portal Route Configuration
- * 
- * Keep the path in a single constant so it can easily be changed later
- * (e.g., when the custom Airbus domain is connected).
+ * Unified Admin Console Route Configuration
+ *
+ * Admin lives at /admin and /admin/* inside the single AirBus web application.
+ * Legacy /admin-portal-k7x2q9 paths redirect to /admin.
  */
-export const ADMIN_PORTAL_PATH = '/admin-portal-k7x2q9';
+export const ADMIN_PORTAL_PATH = '/admin';
 export const ADMIN_ALIAS_PATH = '/admin';
+export const LEGACY_ADMIN_PORTAL_PATH = '/admin-portal-k7x2q9';
+
+export type AdminSubTab =
+  | 'queue'
+  | 'review-queue'
+  | 'wallets'
+  | 'ads'
+  | 'plans'
+  | 'listings'
+  | 'media'
+  | 'users'
+  | 'reports'
+  | 'reviews'
+  | 'audit'
+  | 'posts'
+  | 'withdrawals'
+  | 'settings'
+  | 'treasury'
+  | 'dormant'
+  | 'negotiations'
+  | 'trip-dating'
+  | 'plus-local';
+
+const VALID_ADMIN_SUBTABS = new Set<AdminSubTab>([
+  'queue',
+  'review-queue',
+  'wallets',
+  'ads',
+  'plans',
+  'listings',
+  'media',
+  'users',
+  'reports',
+  'reviews',
+  'audit',
+  'posts',
+  'withdrawals',
+  'settings',
+  'treasury',
+  'dormant',
+  'negotiations',
+  'trip-dating',
+  'plus-local',
+]);
 
 /**
- * Normalizes a pathname to check if it matches the private admin portal route (/admin-portal-k7x2q9 or /admin).
- * Handles both production (root `/`) and Vite base prefix (e.g., `/AirbusGlobal/`).
+ * Checks whether the current pathname targets /admin or /admin/* (or /AirbusGlobal/admin/*).
  */
-export function isAdminRoute(pathname: string = window.location.pathname): boolean {
+export function isAdminRoute(pathname: string = typeof window !== 'undefined' ? window.location.pathname : '/'): boolean {
   const cleanPath = ('/' + pathname.replace(/^\/+/, '')).replace(/\/+$/, '') || '/';
+  return /^\/(?:AirbusGlobal\/)?admin(?:\/|$)/i.test(cleanPath);
+}
 
-  if (cleanPath === ADMIN_PORTAL_PATH || cleanPath.endsWith(ADMIN_PORTAL_PATH)) {
-    return true;
+/**
+ * Checks whether the pathname is the retired standalone /admin-portal-k7x2q9* path.
+ */
+export function isLegacyAdminPortalRoute(pathname: string = typeof window !== 'undefined' ? window.location.pathname : '/'): boolean {
+  const cleanPath = ('/' + pathname.replace(/^\/+/, '')).replace(/\/+$/, '') || '/';
+  return /^\/(?:AirbusGlobal\/)?admin-portal-k7x2q9(?:\/|$)/i.test(cleanPath);
+}
+
+/**
+ * Parses /admin/<subTab> into a valid AdminDashboard tab identifier.
+ */
+export function getAdminTabFromPath(pathname: string = typeof window !== 'undefined' ? window.location.pathname : '/'): AdminSubTab {
+  const cleanPath = ('/' + pathname.replace(/^\/+/, '')).replace(/\/+$/, '');
+  const match = cleanPath.match(/^\/(?:AirbusGlobal\/)?admin\/([^/]+)/i);
+  if (!match) return 'queue';
+  const seg = match[1].toLowerCase();
+  if (seg === 'payments') return 'queue';
+  if (VALID_ADMIN_SUBTABS.has(seg as AdminSubTab)) {
+    return seg as AdminSubTab;
   }
-
-  if (cleanPath === ADMIN_ALIAS_PATH || cleanPath.endsWith(ADMIN_ALIAS_PATH)) {
-    return true;
-  }
-
-  return false;
+  return 'queue';
 }
 
 /**
@@ -41,8 +98,12 @@ export function getNormalizedBasePrefix(pathname: string = typeof window !== 'un
 }
 
 /**
- * Returns the full navigation path for the admin portal, taking into account Vite base URL.
+ * Returns the full navigation path for the unified /admin route or /admin/<subTab>.
  */
-export function getAdminPortalHref(): string {
-  return `${getNormalizedBasePrefix()}${ADMIN_PORTAL_PATH}`;
+export function getAdminPortalHref(subTab?: string): string {
+  const prefix = getNormalizedBasePrefix();
+  if (subTab && subTab !== 'queue') {
+    return `${prefix}${ADMIN_PORTAL_PATH}/${encodeURIComponent(subTab)}`;
+  }
+  return `${prefix}${ADMIN_PORTAL_PATH}`;
 }

@@ -1,4 +1,8 @@
 User-agent: *
+Disallow: /admin
+Disallow: /admin/
 Disallow: /admin-portal-k7x2q9
+Disallow: /AirbusGlobal/admin
 Disallow: /AirbusGlobal/admin-portal-k7x2q9
 Allow: /
+

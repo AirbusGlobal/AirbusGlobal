@@ -14,7 +14,8 @@
       "languages": "English, Swahili",
       "idVerified": true,
       "isVVVIP": false,
-      "createdAt": 1793282710824
+      "createdAt": 1793282710824,
+      "emailVerified": true
     },
     {
       "id": "u_owner",
@@ -30,7 +31,8 @@
       "languages": "English, Swahili, French",
       "idVerified": true,
       "isVVVIP": true,
-      "createdAt": 1790690711009
+      "createdAt": 1790690711009,
+      "emailVerified": true
     },
     {
       "id": "u_admin_master",
@@ -46,7 +48,8 @@
       "languages": "English, Swahili",
       "idVerified": true,
       "isVVVIP": true,
-      "createdAt": 1785506711199
+      "createdAt": 1785506711199,
+      "emailVerified": true
     }
   ],
   "stays": [
@@ -2039,6 +2042,26 @@
   ],
   "notifications": [
     {
+      "id": "notif_adexp_ad_2_1796371815294",
+      "userEmail": "guest@airbus.ke",
+      "title": "Advert Expired — Request Extension?",
+      "message": "Your advert \"Nyali Coastal Watersports & Jet Ski Hire\" ended on 3 Dec 2026 after 7 day(s) and is now inactive. Would you like to request an extension? Submit a new extension request for Admin approval.",
+      "read": false,
+      "link": "/#owner",
+      "type": "system",
+      "createdAt": 1796371815294
+    },
+    {
+      "id": "notif_adexp_ad_1_1796371815294",
+      "userEmail": "guest@airbus.ke",
+      "title": "Advert Expired — Request Extension?",
+      "message": "Your advert \"Nairobi Airport Transfers & Chauffeur VIP\" ended on 2 Dec 2026 after 5 day(s) and is now inactive. Would you like to request an extension? Submit a new extension request for Admin approval.",
+      "read": false,
+      "link": "/#owner",
+      "type": "system",
+      "createdAt": 1796371815294
+    },
+    {
       "id": "notif_host_remind_24h_b_demo_upcoming_24h",
       "userEmail": "owner@airbus.ke",
       "title": "🛎️ Guest Check-in within 24 Hours: Sarah Wanjiku",
@@ -2097,7 +2120,11 @@
       "action": "plan_approved",
       "actorEmail": "admin@airbus.ke",
       "details": "Approved Diamond plan payment QGH7X2K9LM for owner@airbus.ke",
-      "createdAt": 1795010730789
+      "createdAt": 1795010730789,
+      "who": "admin@airbus.ke",
+      "timestamp": 1795010730789,
+      "ip": "internal",
+      "target": "owner@airbus.ke"
     }
   ],
   "settings": {
@@ -2308,7 +2335,7 @@
       "totalAmount": 500,
       "platformFee": 150,
       "hostNet": 350,
-      "status": "approved",
+      "status": "expired",
       "views": 342,
       "clicks": 48,
       "startsAt": 1795788311201,
@@ -2319,7 +2346,8 @@
       "start_at": 1795788311201,
       "end_at": 1796220311201,
       "amount_paid": 500,
-      "amountPaid": 500
+      "amountPaid": 500,
+      "expiryNotifiedAt": 1796371815294
     },
     {
       "id": "ad_2",
@@ -2335,7 +2363,7 @@
       "totalAmount": 700,
       "platformFee": 210,
       "hostNet": 490,
-      "status": "approved",
+      "status": "expired",
       "views": 520,
       "clicks": 82,
       "startsAt": 1795701911201,
@@ -2346,7 +2374,8 @@
       "start_at": 1795701911201,
       "end_at": 1796306711201,
       "amount_paid": 700,
-      "amountPaid": 700
+      "amountPaid": 700,
+      "expiryNotifiedAt": 1796371815294
     },
     {
       "id": "ad_worked_example_3",
@@ -15197,6 +15226,35 @@
           }
         ],
         "hadSubNotifKeys": true
+      }
+    },
+    {
+      "id": "v8_unified_admin_owner_and_audit",
+      "appliedAt": 1796372356326,
+      "snapshot": {
+        "prevUserStates": [
+          {
+            "id": "u_guest",
+            "email": "guest@airbus.ke",
+            "role": "guest",
+            "portal": "guest"
+          },
+          {
+            "id": "u_owner",
+            "email": "owner@airbus.ke",
+            "role": "owner",
+            "portal": "owner"
+          },
+          {
+            "id": "u_admin_master",
+            "email": "kamalahari93@gmail.com",
+            "role": "admin",
+            "portal": "admin"
+          }
+        ],
+        "prevAuditIds": [
+          "aud_1"
+        ]
       }
     }
   ],

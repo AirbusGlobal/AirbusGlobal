@@ -41,6 +41,7 @@ interface MobileMenuDrawerProps {
   onOpenPlans?: () => void;
   onOpenSettings?: () => void;
   onOpenAdminWallet?: () => void;
+  onOpenAdmin?: () => void;
 }
 
 export const MobileMenuDrawer: React.FC<MobileMenuDrawerProps> = ({
@@ -57,6 +58,7 @@ export const MobileMenuDrawer: React.FC<MobileMenuDrawerProps> = ({
   onOpenPlans,
   onOpenSettings,
   onOpenAdminWallet,
+  onOpenAdmin,
 }) => {
   const [openSection, setOpenSection] = useState<'destinations' | 'hosting' | 'support' | 'legal' | null>(null);
 
@@ -280,6 +282,22 @@ export const MobileMenuDrawer: React.FC<MobileMenuDrawerProps> = ({
                 Free
               </span>
             </button>
+
+            {user?.role === 'admin' && onOpenAdmin && (
+              <button
+                onClick={() => {
+                  onOpenAdmin();
+                  onClose();
+                }}
+                className="w-full flex items-center justify-between p-2.5 rounded-2xl text-xs font-extrabold bg-amber-500 text-stone-950 hover:bg-amber-400 transition cursor-pointer shadow-sm"
+              >
+                <div className="flex items-center gap-2.5">
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Admin</span>
+                </div>
+                <ChevronRight className="w-4 h-4 opacity-80" />
+              </button>
+            )}
 
             {user?.role === 'admin' && onOpenAdminWallet && (
               <button
