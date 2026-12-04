@@ -22,7 +22,10 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.set('trust proxy', true);
-const isProduction = process.env.NODE_ENV === 'production';
+const isRenderRuntime =
+  process.env.RENDER === 'true' ||
+  Boolean(process.env.RENDER_EXTERNAL_URL || process.env.RENDER_SERVICE_ID);
+const isProduction = process.env.NODE_ENV === 'production' || isRenderRuntime;
 const portArgIdx = process.argv.indexOf('--port');
 const cliPort =
   portArgIdx !== -1 && process.argv[portArgIdx + 1]
@@ -5402,11 +5405,30 @@ async function startServer() {
         .catch(next);
     });
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    const candidateDist = path.resolve(__dirname, 'dist');
+    const cwdDist = path.resolve(process.cwd(), 'dist');
+    const distPath = fs.existsSync(path.join(candidateDist, 'index.html'))
+      ? candidateDist
+      : fs.existsSync(path.join(cwdDist, 'index.html'))
+        ? cwdDist
+        : candidateDist;
+
+    if (!fs.existsSync(path.join(distPath, 'index.html'))) {
+      console.warn('Production dist/index.html missing; running vite build before serving...');
+      const { build: viteBuild } = await import('vite');
+      await viteBuild();
+    }
+
     app.use(express.static(distPath));
     app.use('/AirbusGlobal', express.static(distPath));
     app.get('*', (req, res) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ error: 'API route not found.' });
+      }
+      if (req.path.startsWith('/assets/') || req.path.startsWith('/AirbusGlobal/assets/')) {
+        return res.status(404).type('text/plain').send('Asset not found');
+      }
+      return res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }
 
