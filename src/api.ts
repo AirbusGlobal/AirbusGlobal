@@ -385,9 +385,14 @@ export const api = {
       ...(fetchOptions.headers as Record<string, string>),
     };
 
+    const isPublicAuthMutation =
+      endpoint === '/api/auth/login' ||
+      endpoint === '/api/auth/register' ||
+      endpoint === '/api/auth/recovery';
+
     const slot = explicitSlot || this.getActivePortalSlot(endpoint);
-    const token = this.getToken(slot, endpoint);
-    if (token) {
+    const token = isPublicAuthMutation ? null : this.getToken(slot, endpoint);
+    if (token && !headers['Authorization']) {
       headers['Authorization'] = `Bearer ${token}`;
     }
 
@@ -415,6 +420,7 @@ export const api = {
     let res: Response;
     try {
       res = await fetch(targetUrl, {
+        credentials: 'same-origin',
         ...fetchOptions,
         headers,
       });
@@ -431,21 +437,39 @@ export const api = {
     }
 
     const contentType = res.headers.get('content-type') || '';
-    // Detect static HTML / non-JSON response
-    if (!contentType.includes('application/json')) {
-      if (isCriticalEndpoint) {
-        const unexpectedErr: any = new Error(
-          res.status === 401
-            ? 'Session expired. Please log in again.'
-            : `Server returned an unexpected response (HTTP ${res.status}). Please verify you are signed in and try again.`
-        );
-        unexpectedErr.status = res.status;
-        throw unexpectedErr;
+    let data: any = null;
+    if (contentType.includes('application/json')) {
+      data = await res.json();
+    } else {
+      const rawText = await res.text().catch(() => '');
+      const trimmed = rawText.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          data = JSON.parse(trimmed);
+        } catch {
+          data = null;
+        }
       }
-      return this.getStaticFallback<T>(endpoint);
+      if (!data) {
+        if (isCriticalEndpoint) {
+          let message: string;
+          if (res.status === 401) {
+            message = 'Session expired. Please log in again.';
+          } else if (isPublicAuthMutation) {
+            message =
+              res.status === 403
+                ? 'Sign-in request was blocked before reaching the AirBus server (HTTP 403). Please refresh the page and ensure you are on the live AirBus web server.'
+                : `Sign-in failed due to an unexpected server response (HTTP ${res.status}). Please refresh and try again.`;
+          } else {
+            message = `Server returned an unexpected response (HTTP ${res.status}). Please verify you are signed in and try again.`;
+          }
+          const unexpectedErr: any = new Error(message);
+          unexpectedErr.status = res.status;
+          throw unexpectedErr;
+        }
+        return this.getStaticFallback<T>(endpoint);
+      }
     }
-
-    const data = await res.json();
     if (!res.ok) {
       if (
         res.status === 401 &&
@@ -1825,21 +1849,24 @@ export const api = {
     });
   },
 
-  async markNotificationsRead(): Promise<{ success: boolean }> {
+  async markNotificationsRead(slot?: PortalSlot): Promise<{ success: boolean }> {
     return this.request<{ success: boolean }>('/api/notifications/read', {
       method: 'POST',
+      portalSlot: slot,
     });
   },
 
-  async deleteNotification(id: string): Promise<{ success: boolean }> {
+  async deleteNotification(id: string, slot?: PortalSlot): Promise<{ success: boolean }> {
     return this.request<{ success: boolean }>(`/api/notifications/${id}`, {
       method: 'DELETE',
+      portalSlot: slot,
     });
   },
 
-  async clearAllNotifications(): Promise<{ success: boolean }> {
+  async clearAllNotifications(slot?: PortalSlot): Promise<{ success: boolean }> {
     return this.request<{ success: boolean }>('/api/notifications', {
       method: 'DELETE',
+      portalSlot: slot,
     });
   },
 
@@ -1916,8 +1943,8 @@ export const api = {
     });
   },
 
-  async clearNotifications(): Promise<{ success: boolean }> {
-    return this.clearAllNotifications();
+  async clearNotifications(slot?: PortalSlot): Promise<{ success: boolean }> {
+    return this.clearAllNotifications(slot);
   },
 
   // Dynamic Settings

@@ -393,7 +393,7 @@ export default function App() {
       window.dispatchEvent(new CustomEvent('airbus:realtime-feed', { detail: evt }));
     };
 
-    const slot = isOnAdminRoute ? 'admin' : user?.role === 'owner' ? 'owner' : 'guest';
+    const slot = isOnAdminRoute || user?.role === 'admin' ? 'admin' : user?.role === 'owner' ? 'owner' : 'guest';
     const url = api.getRealtimeFeedUrl(slot);
     let es: EventSource | null = null;
     try {
@@ -621,7 +621,7 @@ export default function App() {
 
   // Real-Time Wallet & Payment SSE Stream (Updates Admin, Host & Guest wallets immediately on deposit & approval)
   useEffect(() => {
-    const slot = isOnAdminRoute ? 'admin' : user?.role === 'owner' ? 'owner' : 'guest';
+    const slot = isOnAdminRoute || user?.role === 'admin' ? 'admin' : user?.role === 'owner' ? 'owner' : 'guest';
     const token = api.getToken(slot);
     if (!user || !token || typeof EventSource === 'undefined') return;
 
@@ -1945,18 +1945,21 @@ export default function App() {
         onClose={() => setNotificationsOpen(false)}
         notifications={notifications}
         onMarkAllRead={async () => {
-          await api.markNotificationsRead();
+          const slot = user?.role === 'admin' ? 'admin' : user?.role === 'owner' ? 'owner' : 'guest';
+          await api.markNotificationsRead(slot);
           setUnreadNotifsCount(0);
           setNotifications(prev => prev.map(n => ({ ...n, read: true })));
         }}
         onDeleteNotification={async id => {
-          await api.deleteNotification(id);
+          const slot = user?.role === 'admin' ? 'admin' : user?.role === 'owner' ? 'owner' : 'guest';
+          await api.deleteNotification(id, slot);
           setNotifications(prev => prev.filter(n => n.id !== id));
           setUnreadNotifsCount(prev => Math.max(0, prev - 1));
           showToast('Notification deleted.');
         }}
         onClearAllNotifications={async () => {
-          await api.clearNotifications();
+          const slot = user?.role === 'admin' ? 'admin' : user?.role === 'owner' ? 'owner' : 'guest';
+          await api.clearNotifications(slot);
           setNotifications([]);
           setUnreadNotifsCount(0);
           showToast('All notifications cleared.');

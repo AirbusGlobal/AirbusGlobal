@@ -158,7 +158,7 @@ app.use('/AirbusGlobal/uploads', serveUploadsWithRange, express.static(uploadsRo
 
 // Normalize /AirbusGlobal/api into /api so both paths work seamlessly
 app.use((req, res, next) => {
-  if (req.url.startsWith('/AirbusGlobal/api/')) {
+  if (req.url === '/AirbusGlobal/api' || req.url.startsWith('/AirbusGlobal/api/')) {
     req.url = req.url.replace(/^\/AirbusGlobal/, '');
   }
   next();
@@ -5374,6 +5374,24 @@ app.post('/api/collections/local/request-guide', (req, res) => {
   } catch (err: any) {
     return res.status(400).json({ error: err.message || 'Could not submit guide request.' });
   }
+});
+
+// -----------------------------------------------------------------------------
+// API 404 & JSON ERROR HANDLERS (Ensure /api/* never returns HTML/text fallback)
+// -----------------------------------------------------------------------------
+app.all(['/api', '/api/*'], (_req, res) => {
+  return res.status(404).json({ error: 'API route not found.' });
+});
+
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(err);
+  if (req.path.startsWith('/api/') || req.url.startsWith('/api/')) {
+    const status = Number(err?.status || err?.statusCode) || 500;
+    return res.status(status).json({
+      error: err?.message || `Server error (HTTP ${status})`,
+    });
+  }
+  return next(err);
 });
 
 // -----------------------------------------------------------------------------

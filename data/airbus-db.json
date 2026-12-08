@@ -429,8 +429,7 @@
       "instantBook": false,
       "isFeatured": true,
       "isApprovedByAdmin": true,
-      "isPromoted": true,
-      "promotedUntil": 1796479511200,
+      "isPromoted": false,
       "promotionImpressions": 610,
       "promotionClicks": 84,
       "welcomeGifts": [
@@ -2130,7 +2129,7 @@
   "settings": {
     "adPricePerDay": 100,
     "adPlatformFeePercent": 30,
-    "maxAdSlotsPerPost": 10,
+    "maxAdSlotsPerPost": 5,
     "referralCommissionPercent": 10,
     "referralDurationDays": 365,
     "minWithdrawalKes": 500,
@@ -2514,7 +2513,7 @@
       "cost": 700,
       "startsAt": 1795788311201,
       "expiresAt": 1796393111201,
-      "status": "active",
+      "status": "expired",
       "impressions": 432,
       "clicks": 68,
       "createdAt": 1795788311201
@@ -4215,7 +4214,80 @@
       "updatedAt": 1794732513528
     }
   ],
-  "authSessions": {},
+  "authSessions": {
+    "sess_admin_31ac578c-ef0c-435f-b76f-567af4208e2d": {
+      "token": "sess_admin_31ac578c-ef0c-435f-b76f-567af4208e2d",
+      "userId": "u_admin_master",
+      "userEmail": "kamalahari93@gmail.com",
+      "username": "KamalaHari",
+      "portal": "admin",
+      "role": "admin",
+      "createdAt": 1796738520889,
+      "lastActiveAt": 1796738520889,
+      "idleTimeoutMs": 1200000,
+      "expiresAt": 1799330520889
+    },
+    "sess_admin_ed519c30-fa8b-4bf8-9535-edd2acb6833f": {
+      "token": "sess_admin_ed519c30-fa8b-4bf8-9535-edd2acb6833f",
+      "userId": "u_admin_master",
+      "userEmail": "kamalahari93@gmail.com",
+      "username": "KamalaHari",
+      "portal": "admin",
+      "role": "admin",
+      "createdAt": 1796738538129,
+      "lastActiveAt": 1796738538129,
+      "idleTimeoutMs": 1200000,
+      "expiresAt": 1799330538129
+    },
+    "sess_admin_f965d74d-2bad-4c22-9a25-53e137da2d2f": {
+      "token": "sess_admin_f965d74d-2bad-4c22-9a25-53e137da2d2f",
+      "userId": "u_admin_master",
+      "userEmail": "kamalahari93@gmail.com",
+      "username": "KamalaHari",
+      "portal": "admin",
+      "role": "admin",
+      "createdAt": 1796738587825,
+      "lastActiveAt": 1796738587825,
+      "idleTimeoutMs": 1200000,
+      "expiresAt": 1799330587825
+    },
+    "sess_admin_4e8bb329-aae2-4a4f-96b9-f417b034d9b4": {
+      "token": "sess_admin_4e8bb329-aae2-4a4f-96b9-f417b034d9b4",
+      "userId": "u_admin_master",
+      "userEmail": "kamalahari93@gmail.com",
+      "username": "KamalaHari",
+      "portal": "admin",
+      "role": "admin",
+      "createdAt": 1796738624360,
+      "lastActiveAt": 1796738624389,
+      "idleTimeoutMs": 1200000,
+      "expiresAt": 1799330624360
+    },
+    "sess_admin_daef5cef-8ecd-4bf4-86da-a455ead40d78": {
+      "token": "sess_admin_daef5cef-8ecd-4bf4-86da-a455ead40d78",
+      "userId": "u_admin_master",
+      "userEmail": "kamalahari93@gmail.com",
+      "username": "KamalaHari",
+      "portal": "admin",
+      "role": "admin",
+      "createdAt": 1796738715398,
+      "lastActiveAt": 1796738715398,
+      "idleTimeoutMs": 1200000,
+      "expiresAt": 1799330715398
+    },
+    "sess_admin_c0490cde-6d51-4e25-87b6-3ea692fa504c": {
+      "token": "sess_admin_c0490cde-6d51-4e25-87b6-3ea692fa504c",
+      "userId": "u_admin_master",
+      "userEmail": "kamalahari93@gmail.com",
+      "username": "KamalaHari",
+      "portal": "admin",
+      "role": "admin",
+      "createdAt": 1796738912595,
+      "lastActiveAt": 1796738912622,
+      "idleTimeoutMs": 1200000,
+      "expiresAt": 1799330912595
+    }
+  },
   "failedLoginAttempts": {
     "owner:johndoe76180": {
       "count": 1,
