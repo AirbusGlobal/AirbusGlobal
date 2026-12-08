@@ -585,8 +585,15 @@ export const api = {
   },
 
   // Auth (Admin Email Login + Isolated Guest/Host Portal Login & Sign-Up)
-  async login(email: string, password: string): Promise<{ user: User; token: string }> {
-    const data = await this.request<{ user: User; token: string }>('/api/auth/login', {
+  async login(
+    email: string,
+    password: string
+  ): Promise<{ user: User; token: string; session?: { portal: string; role: string; idleTimeoutMs: number } }> {
+    const data = await this.request<{
+      user: User;
+      token: string;
+      session?: { portal: string; role: string; idleTimeoutMs: number };
+    }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     });
@@ -599,8 +606,12 @@ export const api = {
     portal: 'guest' | 'owner',
     username: string,
     password: string
-  ): Promise<{ user: User; token: string }> {
-    const data = await this.request<{ user: User; token: string }>('/api/auth/login', {
+  ): Promise<{ user: User; token: string; session?: { portal: string; role: string; idleTimeoutMs: number } }> {
+    const data = await this.request<{
+      user: User;
+      token: string;
+      session?: { portal: string; role: string; idleTimeoutMs: number };
+    }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ portal, username, password }),
     });
@@ -806,6 +817,47 @@ export const api = {
 
   async getMyStays(slot?: PortalSlot): Promise<{ stays: Stay[] }> {
     return this.request<{ stays: Stay[] }>('/api/stays/my-submissions', { portalSlot: slot });
+  },
+
+  async getStayDrafts(slot?: PortalSlot): Promise<{ drafts: Stay[] }> {
+    return this.request<{ drafts: Stay[] }>('/api/stays/drafts', { portalSlot: slot });
+  },
+
+  async saveStayDraft(
+    draft: Partial<Stay> & Record<string, any>,
+    slot?: PortalSlot
+  ): Promise<{ draft: Stay }> {
+    if (draft.id && draft.id.startsWith('draft_')) {
+      return this.request<{ draft: Stay }>(`/api/stays/drafts/${encodeURIComponent(draft.id)}`, {
+        method: 'PATCH',
+        portalSlot: slot,
+        body: JSON.stringify(draft),
+      });
+    }
+    return this.request<{ draft: Stay }>('/api/stays/drafts', {
+      method: 'POST',
+      portalSlot: slot,
+      body: JSON.stringify(draft),
+    });
+  },
+
+  async deleteStayDraft(id: string, slot?: PortalSlot): Promise<{ deleted: boolean; id: string }> {
+    return this.request<{ deleted: boolean; id: string }>(`/api/stays/drafts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      portalSlot: slot,
+    });
+  },
+
+  async submitStayDraft(
+    id: string,
+    updates?: Partial<Stay> & Record<string, any>,
+    slot?: PortalSlot
+  ): Promise<{ stay: Stay; message: string }> {
+    return this.request<{ stay: Stay; message: string }>(`/api/stays/drafts/${encodeURIComponent(id)}/submit`, {
+      method: 'POST',
+      portalSlot: slot,
+      body: JSON.stringify(updates || {}),
+    });
   },
 
   async resubmitStay(
@@ -1504,11 +1556,15 @@ export const api = {
     currentEatYear: number;
     selectedFiscalYear: number;
     adminWalletBalance: number;
+    revenueBalance?: number;
+    serviceRevenueBalance?: number;
+    depositsExcludedFromRevenue?: number;
     carryForwardBalance: number;
     yearToDate: {
       fiscalYear: number;
       approvedDeposits: number;
       serviceRevenue: number;
+      revenueNet?: number;
       totalCredits: number;
       specialRefunds: number;
       netReported: number;
@@ -1516,6 +1572,9 @@ export const api = {
     };
     lifetime: {
       totalCredits: number;
+      serviceRevenue?: number;
+      serviceRevenueNet?: number;
+      approvedDeposits?: number;
       totalSpecialRefunds: number;
       reconciledNet: number;
       transactionCount: number;
@@ -1590,6 +1649,10 @@ export const api = {
     fiscalYear: number | null;
     grandTotal: number;
     breakdown: Record<import('./types').AdminWalletPurpose, { amount: number; count: number }>;
+    revenueTotal?: number;
+    revenueBreakdown?: Record<import('./types').AdminWalletPurpose, { amount: number; count: number }>;
+    depositsTotal?: number;
+    depositsCount?: number;
   }> {
     const sp = new URLSearchParams();
     if (params?.from) sp.set('from', params.from);

@@ -77,13 +77,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [registerConfirmPassword, setRegisterConfirmPassword] = useState('');
   const [showRegisterPassword, setShowRegisterPassword] = useState(false);
   const [showRegisterConfirmPassword, setShowRegisterConfirmPassword] = useState(false);
-  const [referralCode, setReferralCode] = useState(() => {
-    try {
-      return localStorage.getItem('airbus_ref_code') || '';
-    } catch {
-      return '';
-    }
-  });
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -237,7 +230,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         portal: registerPortal,
         username: registerUsername.trim(),
         password: registerPassword,
-        referredByCode: referralCode.trim() || undefined,
       });
       onLoginSuccess(res.user);
       onClose();
@@ -828,20 +820,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     {showRegisterConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
-              </div>
-
-              <div>
-                <label className="text-[11px] font-bold uppercase tracking-wider text-stone-300 block mb-0.5 flex items-center justify-between">
-                  <span>Referral Code</span>
-                  <span className="text-[10px] text-cyan-300 font-normal lowercase">(optional · 10% bonus)</span>
-                </label>
-                <input
-                  type="text"
-                  value={referralCode}
-                  onChange={e => setReferralCode(e.target.value.toUpperCase())}
-                  placeholder="e.g. REF-VIP77"
-                  className="neon-input text-xs uppercase font-mono tracking-wider"
-                />
               </div>
 
               {error && (

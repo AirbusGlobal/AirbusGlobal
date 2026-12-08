@@ -168,7 +168,14 @@ export const GuestDashboard: React.FC<GuestDashboardProps> = ({
       loadGuestWallet();
     };
     window.addEventListener('airbus:payment-update', onPaymentUpdate as EventListener);
-    return () => window.removeEventListener('airbus:payment-update', onPaymentUpdate as EventListener);
+    const onActivityUpdate = () => {
+      loadGuestWallet();
+    };
+    window.addEventListener('airbus:activity-update', onActivityUpdate as EventListener);
+    return () => {
+      window.removeEventListener('airbus:payment-update', onPaymentUpdate as EventListener);
+      window.removeEventListener('airbus:activity-update', onActivityUpdate as EventListener);
+    };
   }, [user.email, loadGuestWallet]);
 
   React.useEffect(() => {

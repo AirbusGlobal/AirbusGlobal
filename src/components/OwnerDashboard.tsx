@@ -122,7 +122,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   walletRefreshTick = 0,
   showToast,
 }) => {
-  const [activeTab, setActiveTab] = useState<'listings' | 'reservations' | 'promotions' | 'adverts' | 'wallet' | 'shorts' | 'new-stay' | 'insights'>('listings');
+  const [activeTab, setActiveTab] = useState<'listings' | 'drafts' | 'reservations' | 'promotions' | 'adverts' | 'wallet' | 'shorts' | 'new-stay' | 'insights'>('listings');
+
+  // Host Incomplete Listing Drafts (Electricity Blackout / Interrupt Recovery)
+  const [stayDrafts, setStayDrafts] = useState<Stay[]>([]);
+  const [loadingDrafts, setLoadingDrafts] = useState<boolean>(false);
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
+  const [savingDraft, setSavingDraft] = useState<boolean>(false);
+  const [draftLastSavedAt, setDraftLastSavedAt] = useState<number | null>(null);
+  const localDraftKey = `airbus_host_wizard_draft_${user.email.toLowerCase()}`;
 
   // Host Optional Adverts State
   const [myAdverts, setMyAdverts] = useState<AdRequest[]>([]);
@@ -258,10 +266,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       .finally(() => setLoadingMyAdverts(false));
   };
 
+  const fetchMyDrafts = () => {
+    if (!api.getToken(ownerPortalSlot)) return;
+    setLoadingDrafts(true);
+    api.getStayDrafts(ownerPortalSlot)
+      .then(res => setStayDrafts(res.drafts || []))
+      .catch(() => {})
+      .finally(() => setLoadingDrafts(false));
+  };
+
   useEffect(() => {
     fetchPromotions();
     fetchHostWallet();
     fetchMyAdverts();
+    fetchMyDrafts();
   }, [walletBalance, walletRefreshTick, ownerPortalSlot]);
 
   useEffect(() => {
@@ -269,6 +287,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       fetchHostWallet();
     } else if (activeTab === 'adverts') {
       fetchMyAdverts();
+    } else if (activeTab === 'drafts' || activeTab === 'listings') {
+      fetchMyDrafts();
     }
   }, [activeTab]);
 
@@ -290,13 +310,28 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         });
       }
       fetchHostWallet();
+      fetchPromotions();
+      fetchMyAdverts();
       onRefreshWallet?.();
+    };
+    const handleActivityUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<any>).detail;
+      const targetEmail = String(detail?.targetEmail || '').toLowerCase();
+      if (targetEmail && targetEmail !== user.email.toLowerCase()) return;
+      fetchHostWallet();
+      fetchPromotions();
+      fetchMyAdverts();
+      fetchMyDrafts();
+      onRefreshWallet?.();
+      onRefreshMyStays?.();
     };
     window.addEventListener('airbus:wallet-deposit-submitted', handleSubmitted);
     window.addEventListener('airbus:payment-update', handlePaymentUpdate as EventListener);
+    window.addEventListener('airbus:activity-update', handleActivityUpdate as EventListener);
     return () => {
       window.removeEventListener('airbus:wallet-deposit-submitted', handleSubmitted);
       window.removeEventListener('airbus:payment-update', handlePaymentUpdate as EventListener);
+      window.removeEventListener('airbus:activity-update', handleActivityUpdate as EventListener);
     };
   }, [user.email]);
 
@@ -685,6 +720,345 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     actionText: string;
   } | null>(null);
 
+  const buildDraftPayload = () => {
+    const fullVideoUrl = youtubeVideoId
+      ? `https://www.youtube.com/watch?v=${youtubeVideoId}`
+      : (videoUrl || '');
+    const coverPhoto = wizardPhotos.find(p => p.isCover) || wizardPhotos[0];
+    const thumb = youtubeVideoId
+      ? getYouTubeThumbnailUrl(youtubeVideoId)
+      : (videoPosterUrl || coverPhoto?.url || '');
+    const selectedCollections: Array<'black-friday' | 'work' | 'local' | 'worldwide' | 'escapes' | 'plus'> = [];
+    if (blackFridayOptIn) selectedCollections.push('black-friday');
+    if (isAirbusWork) selectedCollections.push('work');
+    if (isLocalGuideExperience) selectedCollections.push('local');
+    if (isWorldWide) selectedCollections.push('worldwide');
+    if (isEscapeOffer) selectedCollections.push('escapes');
+    if (isPlusVVVIP) selectedCollections.push('plus');
+
+    return {
+      id: activeDraftId || undefined,
+      draftStep: step,
+      title: title.trim() || 'Untitled Draft',
+      draftArea: area.trim(),
+      landmark: landmark.trim(),
+      location: area.trim() ? `${area.trim()} · near ${landmark.trim() || 'Central'}` : 'Kenya',
+      lat: Number(lat),
+      lng: Number(lng),
+      price: Number(price) || 7500,
+      nights: Number(nights) || 1,
+      type: rooms === 1 ? 'Studio' : rooms > 3 ? 'Villa' : 'Apartment',
+      guests: rooms * 2,
+      beds: rooms,
+      area: rooms * 35,
+      features: selectedFeatures,
+      customAmenitiesByCategory,
+      highlights: aiHighlights,
+      description: desc,
+      videoUrl: fullVideoUrl,
+      videoMediaId: !youtubeVideoId ? (videoMediaId || undefined) : undefined,
+      videoThumbnail: thumb,
+      youtubeUrl: youtubeVideoId ? youtubeInput : undefined,
+      youtubeVideoId: youtubeVideoId || undefined,
+      thumbnailUrl: thumb,
+      images: wizardPhotos.map(p => p.url),
+      mediaMode,
+      media: {
+        video: (fullVideoUrl && !fullVideoUrl.startsWith('blob:'))
+          ? {
+              mediaId: !youtubeVideoId ? (videoMediaId || undefined) : undefined,
+              url: fullVideoUrl,
+              thumbnail: thumb,
+              duration: 60,
+              size: videoFile ? videoFile.size : 15000000,
+            }
+          : null,
+        photos: wizardPhotos.map((p, idx) => ({
+          url: p.url,
+          order: idx,
+          isCover: p.isCover ?? idx === 0,
+        })),
+      },
+      hasVideo: Boolean(fullVideoUrl),
+      hasPhotos: wizardPhotos.length > 0,
+      whatsapp: whatsapp || '',
+      affiliateLink: affiliateLink || '',
+      welcomeGifts,
+      hostMessage,
+      instalmentsAccepted,
+      depositRequired,
+      depositAmount: depositRequired ? Number(depositAmount) : undefined,
+      depositReason: depositRequired ? depositReason : undefined,
+      depositRefundTerms: depositRequired ? depositRefundTerms : undefined,
+      collections: selectedCollections,
+      blackFridayOptIn,
+      isAirbusWork,
+      isLocalGuideExperience,
+      isWorldWide,
+      country: isWorldWide ? worldWideCountry.trim() : undefined,
+      isEscapeOffer,
+      isPlusVVVIP,
+    };
+  };
+
+  const resetWizardFields = () => {
+    setSessionRawUploads([]);
+    setEditingResubmitStay(null);
+    setActiveDraftId(null);
+    setDraftLastSavedAt(null);
+    setTitle('');
+    setDesc('');
+    setCustomAmenitiesByCategory({});
+    setCustomAmenityInputs({});
+    setCustomAmenityErrors({});
+    setArea('');
+    setLandmark('');
+    setLat(-1.2683);
+    setLng(36.8044);
+    setRooms(2);
+    setNights(1);
+    setPrice(7500);
+    setVideoFile(null);
+    setVideoPreviewUrl('');
+    setVideoUrl('');
+    setVideoMediaId(null);
+    setVideoPosterUrl('');
+    setYoutubeInput('');
+    setYoutubeVideoId(null);
+    setWelcomeGifts(['Kenyan Safari Kahawa & Fresh Ground Beans', 'Fresh Coconut Water & Tropical Basket']);
+    setHostMessage('Karibu sana! We look forward to hosting you in our serene home.');
+    setInstalmentsAccepted(false);
+    setDepositRequired(false);
+    setDepositAmount(5000);
+    setDepositReason('Security against property damage or lost keys');
+    setDepositRefundTerms('Inspected and refunded directly to guest via M-Pesa within 2 hours of checkout');
+    setBlackFridayOptIn(false);
+    setIsAirbusWork(false);
+    setIsLocalGuideExperience(false);
+    setIsWorldWide(false);
+    setWorldWideCountry('');
+    setIsEscapeOffer(false);
+    setIsPlusVVVIP(false);
+    setMediaMode('both');
+    setWizardPhotos([
+      {
+        url: 'https://images.unsplash.com/photo-1502672260266-1c1ef2d93688?auto=format&fit=crop&w=1200&q=80',
+        order: 0,
+        isCover: true,
+      },
+    ]);
+    setStep(1);
+  };
+
+  const hasMeaningfulWizardInput = Boolean(
+    title.trim() ||
+    area.trim() ||
+    desc.trim() ||
+    landmark.trim() ||
+    videoUrl ||
+    youtubeVideoId ||
+    whatsapp.trim() ||
+    activeDraftId
+  );
+
+  // Electricity blackout protection: auto-save to localStorage immediately & debounce to backend Drafts
+  useEffect(() => {
+    if (activeTab !== 'new-stay' || editingResubmitStay || !isPlanActive) return;
+    if (!hasMeaningfulWizardInput) return;
+
+    const payload = buildDraftPayload();
+    try {
+      window.localStorage.setItem(localDraftKey, JSON.stringify({ ...payload, savedAt: Date.now() }));
+    } catch {
+      // ignore storage quota errors
+    }
+
+    const timer = window.setTimeout(async () => {
+      if (!api.getToken(ownerPortalSlot)) return;
+      try {
+        setSavingDraft(true);
+        const res = await api.saveStayDraft(payload, ownerPortalSlot);
+        if (res?.draft?.id) {
+          setActiveDraftId(res.draft.id);
+          setDraftLastSavedAt(Date.now());
+          setStayDrafts(prev => {
+            const exists = prev.some(d => d.id === res.draft.id);
+            return exists ? prev.map(d => (d.id === res.draft.id ? res.draft : d)) : [res.draft, ...prev];
+          });
+        }
+      } catch {
+        // Keep localStorage copy safe until connection returns
+      } finally {
+        setSavingDraft(false);
+      }
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    activeTab,
+    editingResubmitStay,
+    isPlanActive,
+    step,
+    title,
+    area,
+    landmark,
+    lat,
+    lng,
+    rooms,
+    nights,
+    price,
+    desc,
+    selectedFeatures,
+    customAmenitiesByCategory,
+    whatsapp,
+    affiliateLink,
+    welcomeGifts,
+    hostMessage,
+    instalmentsAccepted,
+    depositRequired,
+    depositAmount,
+    depositReason,
+    depositRefundTerms,
+    blackFridayOptIn,
+    isAirbusWork,
+    isLocalGuideExperience,
+    isWorldWide,
+    worldWideCountry,
+    isEscapeOffer,
+    isPlusVVVIP,
+    mediaMode,
+    wizardPhotos,
+    videoUrl,
+    youtubeVideoId,
+  ]);
+
+  const handleSaveDraftAndExit = async () => {
+    setWizardError(null);
+    const payload = buildDraftPayload();
+    try {
+      window.localStorage.setItem(localDraftKey, JSON.stringify({ ...payload, savedAt: Date.now() }));
+    } catch {
+      // ignore
+    }
+    setSavingDraft(true);
+    try {
+      const res = await api.saveStayDraft(payload, ownerPortalSlot);
+      if (res?.draft) {
+        setActiveDraftId(res.draft.id);
+        setDraftLastSavedAt(Date.now());
+        fetchMyDrafts();
+      }
+      showToast?.('Listing draft saved! You can continue from the Drafts section anytime.');
+      setActiveTab('drafts');
+    } catch (err: any) {
+      setWizardError(err?.message || 'Could not save draft right now, but a local backup was kept.');
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleResumeDraft = (d: Stay & Record<string, any>) => {
+    setEditingResubmitStay(null);
+    setActiveDraftId(d.id);
+    setTitle(d.title === 'Untitled Draft' ? '' : (d.title || ''));
+    const parts = (d.location || '').split('· near ');
+    setArea(typeof d.draftArea === 'string' && d.draftArea ? d.draftArea : (typeof d.area === 'string' ? d.area : ((parts[0] === 'Kenya' ? '' : parts[0]) || '').trim()));
+    setLandmark(d.landmark || ((parts[1] === 'Central' ? '' : parts[1]) || '').trim());
+    setLat(typeof d.lat === 'number' ? d.lat : -1.2683);
+    setLng(typeof d.lng === 'number' ? d.lng : 36.8044);
+    setRooms(Math.max(1, d.beds || 2));
+    setNights(Math.max(1, d.nights || 1));
+    setPrice(d.price || 7500);
+    setDesc(d.description || '');
+    setSelectedFeatures(Array.isArray(d.features) && d.features.length > 0 ? d.features : ['WiFi', 'Parking', 'Kitchen']);
+    setCustomAmenitiesByCategory(
+      d.customAmenitiesByCategory && typeof d.customAmenitiesByCategory === 'object'
+        ? JSON.parse(JSON.stringify(d.customAmenitiesByCategory))
+        : {}
+    );
+    setCustomAmenityInputs({});
+    setCustomAmenityErrors({});
+    setWhatsapp(d.whatsapp || '');
+    setAffiliateLink(d.affiliateLink || '');
+    setWelcomeGifts(Array.isArray(d.welcomeGifts) && d.welcomeGifts.length > 0 ? d.welcomeGifts : ['Kenyan Safari Kahawa & Fresh Ground Beans', 'Fresh Coconut Water & Tropical Basket']);
+    setHostMessage(d.hostMessage || 'Karibu sana! We look forward to hosting you in our serene home.');
+    setInstalmentsAccepted(Boolean(d.instalmentsAccepted));
+    setDepositRequired(Boolean(d.depositRequired));
+    setDepositAmount(d.depositAmount || 5000);
+    setDepositReason(d.depositReason || 'Security against property damage or lost keys');
+    setDepositRefundTerms(d.depositRefundTerms || 'Inspected and refunded directly to guest via M-Pesa within 2 hours of checkout');
+    setBlackFridayOptIn(Boolean(d.blackFridayOptIn));
+    setIsAirbusWork(Boolean(d.isAirbusWork));
+    setIsLocalGuideExperience(Boolean(d.isLocalGuideExperience));
+    setIsWorldWide(Boolean(d.isWorldWide));
+    setWorldWideCountry(d.country || '');
+    setIsEscapeOffer(Boolean(d.isEscapeOffer));
+    setIsPlusVVVIP(Boolean(d.isPlusVVVIP));
+
+    const existingPhotos =
+      d.media?.photos && d.media.photos.length > 0
+        ? d.media.photos.map((p: any, idx: number) => ({ url: p.url, order: idx, isCover: Boolean(p.isCover ?? idx === 0) }))
+        : Array.isArray(d.images) && d.images.length > 0
+        ? d.images.map((url: string, idx: number) => ({ url, order: idx, isCover: idx === 0 }))
+        : [];
+    if (existingPhotos.length > 0) setWizardPhotos(existingPhotos);
+
+    const existingVideo = d.media?.video?.url || d.videoUrl || '';
+    if (d.youtubeVideoId || (existingVideo && isYouTubeUrl(existingVideo))) {
+      setVideoSourceType('youtube');
+      setYoutubeInput(d.youtubeUrl || existingVideo);
+      setYoutubeVideoId(d.youtubeVideoId || extractYouTubeId(existingVideo));
+      setVideoUrl('');
+      setVideoPreviewUrl('');
+      setVideoMediaId(null);
+      setVideoPosterUrl('');
+    } else if (existingVideo && !existingVideo.startsWith('blob:')) {
+      setVideoSourceType('upload');
+      setVideoUrl(existingVideo);
+      setVideoPreviewUrl(existingVideo);
+      setVideoMediaId(d.videoMediaId || d.media?.video?.mediaId || null);
+      setVideoPosterUrl(d.media?.video?.thumbnail || d.thumbnailUrl || '');
+      setYoutubeInput('');
+      setYoutubeVideoId(null);
+    } else {
+      setVideoUrl('');
+      setVideoPreviewUrl('');
+      setVideoMediaId(null);
+      setVideoPosterUrl('');
+      setYoutubeInput('');
+      setYoutubeVideoId(null);
+    }
+
+    if (d.mediaMode === 'both' || d.mediaMode === 'video' || d.mediaMode === 'photos') {
+      setMediaMode(d.mediaMode);
+    } else if (existingVideo && existingPhotos.length > 0) setMediaMode('both');
+    else if (existingVideo) setMediaMode('video');
+    else setMediaMode('photos');
+
+    setDraftLastSavedAt(d.draftSavedAt || d.updatedAt || Date.now());
+    setWizardError(null);
+    setStep(Math.min(3, Math.max(1, Number(d.draftStep) || 1)));
+    setActiveTab('new-stay');
+  };
+
+  const handleDeleteDraft = async (draftId: string) => {
+    try {
+      await api.deleteStayDraft(draftId, ownerPortalSlot);
+      setStayDrafts(prev => prev.filter(d => d.id !== draftId));
+      if (activeDraftId === draftId) {
+        try {
+          window.localStorage.removeItem(localDraftKey);
+        } catch {
+          // ignore
+        }
+        resetWizardFields();
+      }
+      showToast?.('Draft removed.');
+    } catch (err: any) {
+      showToast?.(err?.message || 'Could not remove draft.');
+    }
+  };
+
   const handleAddListingClick = () => {
     // 1. Check whether owner has an ACTIVE subscription
     if (!isPlanActive) {
@@ -709,6 +1083,23 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       return;
     }
 
+    // Check if there is a fresh local backup not yet resumed
+    if (!activeDraftId) {
+      try {
+        const raw = window.localStorage.getItem(localDraftKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && (parsed.title && parsed.title !== 'Untitled Draft' || parsed.area || parsed.description)) {
+            handleResumeDraft(parsed);
+            showToast?.('Restored your unsaved listing progress automatically.');
+            return;
+          }
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+
     // Allowed: continue to the listing form
     setEditingResubmitStay(null);
     setStep(1);
@@ -716,6 +1107,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   };
 
   const handleStartEditResubmit = (s: Stay) => {
+    setActiveDraftId(null);
     setEditingResubmitStay(s);
     setTitle(s.title || '');
     const parts = (s.location || '').split('· near ');
@@ -941,36 +1333,55 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     setAdFeedback(null);
     const targetStay = myStays.find(s => s.id === adStayId) || myStays[0];
     if (!targetStay) {
-      setAdFeedback({ type: 'error', msg: 'Please create a listing before submitting an advert.' });
+      setAdFeedback({ type: 'error', msg: 'Please create a listing before activating an advert.' });
       return;
     }
     if (!adTitle.trim()) {
       setAdFeedback({ type: 'error', msg: 'Please enter an advert headline title.' });
       return;
     }
+    const advertCost = Math.max(1, adDays) * 100;
+    if (walletBalance < advertCost) {
+      setAdFeedback({
+        type: 'error',
+        msg: `Insufficient wallet coins (KES ${walletBalance.toLocaleString()} available, KES ${advertCost.toLocaleString()} required). Please deposit via M-Pesa first.`,
+      });
+      return;
+    }
     setAdSubmitting(true);
     try {
       const cover = targetStay.thumbnailUrl || targetStay.images?.[0] || targetStay.media?.photos?.[0]?.url || '';
-      const res = await api.createAd({
-        stayId: targetStay.id,
-        title: adTitle.trim(),
-        description: adDesc.trim() || targetStay.description?.slice(0, 140) || `Book ${targetStay.title} in ${targetStay.location}`,
-        imageUrl: cover,
-        targetUrl: `/#stay-${targetStay.id}`,
-        tag: adTag.trim() || 'Featured Advert',
-        days: adDays,
-        extensionOfAdId: extendingAdId || undefined,
-      });
+      const res = await api.createAd(
+        {
+          stayId: targetStay.id,
+          title: adTitle.trim(),
+          description: adDesc.trim() || targetStay.description?.slice(0, 140) || `Book ${targetStay.title} in ${targetStay.location}`,
+          imageUrl: cover,
+          targetUrl: `/#stay-${targetStay.id}`,
+          tag: adTag.trim() || 'Featured Advert',
+          days: adDays,
+          payNow: true,
+          paymentMethod: 'wallet',
+          extensionOfAdId: extendingAdId || undefined,
+        },
+        ownerPortalSlot
+      );
       setAdFeedback({
         type: 'success',
-        msg: res.message || 'Advert submitted for Admin approval! Your AirBus Wallet will only be charged once approved.',
+        msg:
+          res.message ||
+          `Advert paid (KES ${advertCost.toLocaleString()} debited) & activated immediately! Now showing on "${targetStay.title}" footer & related Shorts.`,
       });
       setAdTitle('');
       setAdDesc('');
       setExtendingAdId(null);
       fetchMyAdverts();
+      fetchHostWallet();
+      onRefreshWallet?.();
+      onRefreshMyStays?.();
+      showToast?.(`Advert activated immediately! Remaining wallet: KES ${(res.walletBalance ?? Math.max(0, walletBalance - advertCost)).toLocaleString()}`);
     } catch (err: any) {
-      setAdFeedback({ type: 'error', msg: err.message || 'Could not submit advert request.' });
+      setAdFeedback({ type: 'error', msg: err.message || 'Could not activate advert.' });
     } finally {
       setAdSubmitting(false);
     }
@@ -985,7 +1396,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     setExtendingAdId(ad.id);
     setAdFeedback({
       type: 'success',
-      msg: `Pre-filled extension for "${ad.title}". Adjust days if needed and submit as a new Admin-approved request.`,
+      msg: `Pre-filled extension for "${ad.title}". Adjust days if needed and pay directly from your wallet for instant activation.`,
     });
   };
 
@@ -1147,9 +1558,23 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         isPlusVVVIP,
       };
 
-      const savedStay = editingResubmitStay && onResubmitStay
-        ? await onResubmitStay(editingResubmitStay.id, stayPayload)
-        : await onCreateStay(stayPayload);
+      let savedStay: any = null;
+      if (editingResubmitStay && onResubmitStay) {
+        savedStay = await onResubmitStay(editingResubmitStay.id, stayPayload);
+      } else if (activeDraftId) {
+        const subRes = await api.submitStayDraft(activeDraftId, stayPayload, ownerPortalSlot);
+        savedStay = subRes.stay;
+        setStayDrafts(prev => prev.filter(d => d.id !== activeDraftId));
+        showToast?.(subRes.message || 'Draft submitted for Admin review!');
+      } else {
+        savedStay = await onCreateStay(stayPayload);
+      }
+
+      try {
+        window.localStorage.removeItem(localDraftKey);
+      } catch {
+        // ignore
+      }
 
       if (!editingResubmitStay && savedStay && savedStay.id) {
         if (autoCreateShortOnUpload && isPlanActive && tierRules.shorts_per_listing > 0) {
@@ -1193,42 +1618,9 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       }
 
       // Reset wizard after confirmed submission
-      setSessionRawUploads([]);
-      setEditingResubmitStay(null);
-      setTitle('');
-      setDesc('');
-      setCustomAmenitiesByCategory({});
-      setCustomAmenityInputs({});
-      setCustomAmenityErrors({});
-      setArea('');
-      setLandmark('');
-      setLat(-1.2683);
-      setLng(36.8044);
-      setRooms(2);
-      setNights(1);
-      setVideoFile(null);
-      setVideoPreviewUrl('');
-      setVideoUrl('');
-      setVideoMediaId(null);
-      setVideoPosterUrl('');
-      setYoutubeInput('');
-      setYoutubeVideoId(null);
-      setWelcomeGifts(['Kenyan Safari Kahawa & Fresh Ground Beans', 'Fresh Coconut Water & Tropical Basket']);
-      setHostMessage('Karibu sana! We look forward to hosting you in our serene home.');
-      setInstalmentsAccepted(false);
-      setDepositRequired(false);
-      setDepositAmount(5000);
-      setDepositReason('Security against property damage or lost keys');
-      setDepositRefundTerms('Inspected and refunded directly to guest via M-Pesa within 2 hours of checkout');
-      setBlackFridayOptIn(false);
-      setIsAirbusWork(false);
-      setIsLocalGuideExperience(false);
-      setIsWorldWide(false);
-      setWorldWideCountry('');
-      setIsEscapeOffer(false);
-      setIsPlusVVVIP(false);
-      setStep(1);
+      resetWizardFields();
       setActiveTab('listings');
+      fetchMyDrafts();
       onRefreshMyStays?.();
     } catch (err: any) {
       setWizardError(err.message || 'Failed to submit stay.');
@@ -1678,11 +2070,50 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         </div>
       </div>
 
+      {/* Prominent Drafts Blackout-Recovery Banner */}
+      {stayDrafts.length > 0 && activeTab !== 'new-stay' && activeTab !== 'drafts' && (
+        <div className="mb-5 p-4 rounded-2xl bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-rose-500/10 border border-amber-400/50 dark:border-amber-600/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-500 text-stone-950 flex items-center justify-center shrink-0 shadow-sm">
+              <Clock className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-black text-stone-900 dark:text-white flex items-center gap-2">
+                <span>Unfinished Listing Drafts Saved ({stayDrafts.length})</span>
+                <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-amber-400 text-stone-950">
+                  Power-Loss Safe
+                </span>
+              </h3>
+              <p className="text-xs text-stone-600 dark:text-stone-300 mt-0.5">
+                Resume &ldquo;{stayDrafts[0]?.title || 'Untitled Draft'}&rdquo; from Step {stayDrafts[0]?.draftStep || 1} of 3 without starting over.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleResumeDraft(stayDrafts[0])}
+              className="px-4 py-2 rounded-full bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-black shadow-sm cursor-pointer flex items-center gap-1.5"
+            >
+              <span>Continue Where You Left Off</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('drafts')}
+              className="px-3.5 py-2 rounded-full bg-white dark:bg-stone-800 border border-stone-200 dark:border-stone-700 text-stone-800 dark:text-stone-200 text-xs font-bold hover:bg-stone-100 cursor-pointer"
+            >
+              View All Drafts
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Tabs */}
       <div className="flex items-center gap-2 overflow-x-auto pb-3 mb-6 border-b border-stone-200 dark:border-stone-800">
         <button
           onClick={() => setActiveTab('listings')}
-          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer shrink-0 ${
             activeTab === 'listings'
               ? 'bg-[#e4002b] text-white shadow-sm'
               : 'text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800'
@@ -1692,8 +2123,30 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         </button>
 
         <button
+          onClick={() => {
+            setActiveTab('drafts');
+            fetchMyDrafts();
+          }}
+          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 ${
+            activeTab === 'drafts'
+              ? 'bg-amber-500 text-stone-950 shadow-md'
+              : stayDrafts.length > 0
+              ? 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-400/50 hover:bg-amber-500/20'
+              : 'text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800'
+          }`}
+        >
+          <Clock className="w-4 h-4" />
+          <span>Drafts ({stayDrafts.length})</span>
+          {stayDrafts.length > 0 && (
+            <span className="bg-stone-950 text-amber-300 text-[10px] font-black px-1.5 py-0.2 rounded-full">
+              Resume
+            </span>
+          )}
+        </button>
+
+        <button
           onClick={() => setActiveTab('reservations')}
-          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 ${
             activeTab === 'reservations'
               ? 'bg-[#e4002b] text-white shadow-sm'
               : 'text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800'
@@ -1709,7 +2162,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
         <button
           onClick={() => setActiveTab('promotions')}
-          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 ${
             activeTab === 'promotions'
               ? 'bg-gradient-to-r from-amber-500 to-rose-500 text-white shadow-md'
               : 'text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800'
@@ -1737,11 +2190,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         >
           <Megaphone className="w-4 h-4 text-pink-500" />
           <span>Adverts ({myAdverts.length})</span>
-          {myAdverts.some(a => a.status === 'pending') && (
-            <span className="bg-amber-400 text-stone-950 text-[10px] font-black px-1.5 py-0.2 rounded-full">
-              Pending
-            </span>
-          )}
         </button>
 
         <button
@@ -1835,7 +2283,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         <div className="text-xs text-rose-800 dark:text-rose-200 space-y-0.5">
                           <div className="font-extrabold flex items-center gap-1.5">
                             <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                            <span>Declined by Admin Review</span>
+                            <span>Returned for Amendment · Needs Update</span>
                           </div>
                           <p className="text-[11px] leading-relaxed">
                             {s.admin_feedback || s.moderationReason || 'Please update this listing and resubmit for review.'}
@@ -2469,6 +2917,126 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         </div>
       )}
 
+      {/* TAB: HOST DRAFTS QUEUE (BLACKOUT RECOVERY) */}
+      {activeTab === 'drafts' && (
+        <div className="space-y-5">
+          <div className="p-5 rounded-3xl bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-stone-900/5 border border-amber-400/50 dark:border-amber-700/50 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <span className="px-2.5 py-0.5 rounded-full bg-amber-400 text-stone-950 text-[10px] font-black uppercase">
+                  Host Drafts Queue
+                </span>
+                <span className="text-[11px] font-bold text-stone-500">
+                  Saved on server automatically as you type
+                </span>
+              </div>
+              <h3 className="text-lg font-black text-stone-900 dark:text-white">
+                Incomplete Listings (Protected Against Power Blackouts)
+              </h3>
+              <p className="text-xs text-stone-600 dark:text-stone-300 max-w-2xl">
+                Every unfinished listing queues safely here until you finish and submit for Admin review. Drafts never count against your plan listing limit until submitted.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={fetchMyDrafts}
+                className="px-3.5 py-2 rounded-full border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingDrafts ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  resetWizardFields();
+                  handleAddListingClick();
+                }}
+                className="px-4 py-2 rounded-full bg-[#e4002b] hover:bg-[#c90026] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-sm"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Start New Listing</span>
+              </button>
+            </div>
+          </div>
+
+          {stayDrafts.length === 0 ? (
+            <div className="p-12 text-center bg-white dark:bg-[#15171e] rounded-3xl border border-dashed border-stone-200 dark:border-stone-800 space-y-3">
+              <Clock className="w-11 h-11 text-amber-500 mx-auto" />
+              <h4 className="text-base font-extrabold text-stone-900 dark:text-white">No saved drafts yet</h4>
+              <p className="text-xs text-stone-500 max-w-md mx-auto">
+                Start creating a listing and it will auto-save here so you can pause or recover anytime after an electricity outage without losing progress.
+              </p>
+              <button
+                type="button"
+                onClick={handleAddListingClick}
+                className="px-5 py-2.5 rounded-full bg-[#e4002b] text-white text-xs font-bold hover:bg-[#c90026] cursor-pointer"
+              >
+                Create a Listing
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4">
+              {stayDrafts.map(d => (
+                <div
+                  key={d.id}
+                  className="bg-white dark:bg-[#15171e] p-5 rounded-3xl border border-amber-300/70 dark:border-amber-800/60 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                >
+                  <div className="flex items-start gap-3.5">
+                    <div className="w-16 h-14 rounded-xl overflow-hidden bg-stone-900 shrink-0 flex items-center justify-center">
+                      {d.thumbnailUrl ? (
+                        <img src={d.thumbnailUrl} alt={d.title || 'Draft'} className="w-full h-full object-cover" />
+                      ) : (
+                        <Layers className="w-5 h-5 text-amber-400" />
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-amber-400 text-stone-950">
+                          Draft · Step {d.draftStep || 1} of 3
+                        </span>
+                        <span className="text-[11px] font-semibold text-stone-500">
+                          Saved {formatEATDateTime(d.draftSavedAt || d.updatedAt || d.createdAt)}
+                        </span>
+                      </div>
+                      <h4 className="text-sm font-extrabold text-stone-900 dark:text-white">
+                        {d.title && d.title !== 'Untitled Draft' ? d.title : 'Untitled Listing Draft'}
+                      </h4>
+                      <p className="text-xs text-stone-500">
+                        {d.location || 'Location pending'} · KES {(d.price || 7500).toLocaleString()}/night · {(d.features || []).length} amenities selected
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleResumeDraft(d)}
+                      className="px-4 py-2 rounded-full bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-black shadow-sm cursor-pointer flex items-center gap-1.5"
+                    >
+                      <span>Continue Where You Left Off</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (window.confirm('Delete this saved draft permanently?')) {
+                          handleDeleteDraft(d.id);
+                        }
+                      }}
+                      className="p-2 rounded-full text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                      title="Delete Draft"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* TAB 2: RESERVATIONS QUEUE */}
       {activeTab === 'reservations' && (
         <div className="space-y-6">
@@ -2868,7 +3436,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         </div>
       )}
 
-      {/* TAB: OPTIONAL PAID ADVERTS (ADMIN-APPROVED) */}
+      {/* TAB: OPTIONAL PAID ADVERTS (INSTANT WALLET PAYMENT) */}
       {activeTab === 'adverts' && (
         <div className="space-y-6">
           <div className="p-6 rounded-3xl bg-gradient-to-r from-pink-950/60 via-stone-900 to-purple-950/60 border border-pink-500/30 text-white shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
@@ -2877,13 +3445,13 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 <span className="p-2 rounded-xl bg-gradient-to-tr from-[#ff2e93] to-[#8b5cf6] text-white shadow-sm">
                   <Megaphone className="w-5 h-5" />
                 </span>
-                <h3 className="text-lg font-black tracking-wide">Listing Adverts (Optional)</h3>
-                <span className="text-[10px] bg-pink-400 text-stone-950 font-black px-2.5 py-0.5 rounded-full uppercase">
-                  KES 100 / Day · Billed on Approval
+                <h3 className="text-lg font-black tracking-wide">Listing Adverts (Instant Activation)</h3>
+                <span className="text-[10px] bg-emerald-400 text-stone-950 font-black px-2.5 py-0.5 rounded-full uppercase">
+                  KES 100 / Day · Paid Instantly from Wallet
                 </span>
               </div>
               <p className="text-xs text-stone-300 leading-relaxed">
-                Promoting an advert is completely optional. Submitting creates a Pending Approval request with zero wallet charge—your AirBus Wallet is only billed once an Admin approves it. Expired adverts never auto-extend.
+                Promoting an advert is optional and requires zero Admin approval. As long as your wallet has enough coins, paying immediately debits your wallet, credits AirBus Admin Wallet, and activates the advert on your selected listing footer &amp; related Shorts.
               </p>
             </div>
             <div className="p-4 rounded-2xl bg-white/5 border border-white/10 text-center shrink-0 w-full md:w-auto">
@@ -2903,7 +3471,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             <div className="flex items-center justify-between">
               <h4 className="text-sm font-extrabold text-stone-900 dark:text-white flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-[#ff2e93]" />
-                <span>{extendingAdId ? 'Request Advert Extension (New Submission)' : 'Submit an Optional Advert Request'}</span>
+                <span>{extendingAdId ? 'Extend Advert (Instant Wallet Pay)' : 'Pay & Launch Listing Advert Instantly'}</span>
               </h4>
               {extendingAdId && (
                 <button
@@ -3019,18 +3587,22 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-stone-100 dark:border-stone-800 text-xs">
               <div className="text-stone-600 dark:text-stone-400">
-                Estimated Charge on Admin Approval:{' '}
+                Total Advert Fee:{' '}
                 <strong className="text-stone-900 dark:text-white font-mono">
                   KES {(adDays * 100).toLocaleString()}
                 </strong>{' '}
-                <span className="text-[11px] text-emerald-600 dark:text-emerald-400">(KES 0 charged today)</span>
+                {walletBalance < adDays * 100 ? (
+                  <span className="text-[11px] text-rose-500 font-bold">(Insufficient coins — Deposit M-Pesa first)</span>
+                ) : (
+                  <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">(Instant wallet debit &amp; live activation)</span>
+                )}
               </div>
               <button
                 type="submit"
-                disabled={adSubmitting || myStays.length === 0}
+                disabled={adSubmitting || myStays.length === 0 || walletBalance < adDays * 100}
                 className="px-5 py-2.5 rounded-full bg-gradient-to-r from-[#ff2e93] to-[#8b5cf6] text-white font-extrabold hover:opacity-95 disabled:opacity-50 cursor-pointer"
               >
-                {adSubmitting ? 'Submitting...' : 'Submit Advert for Approval'}
+                {adSubmitting ? 'Activating...' : `Pay KES ${(adDays * 100).toLocaleString()} & Activate Advert`}
               </button>
             </div>
           </form>
@@ -3867,7 +4439,28 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             </div>
           )}
 
-          {/* Steps Indicator */}
+          {/* Steps Indicator + Blackout Auto-Save Status */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 text-[11px]">
+            <span className="text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {savingDraft
+                ? 'Saving draft to server...'
+                : draftLastSavedAt
+                ? `Auto-saved to Drafts (${formatEATDateTime(draftLastSavedAt)})`
+                : 'Auto-saves automatically to Drafts if power goes out'}
+            </span>
+            {!editingResubmitStay && (
+              <button
+                type="button"
+                onClick={handleSaveDraftAndExit}
+                disabled={savingDraft}
+                className="px-3 py-1 rounded-full bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/50 text-amber-800 dark:text-amber-300 font-bold cursor-pointer disabled:opacity-50"
+              >
+                {savingDraft ? 'Saving...' : 'Save Draft & Exit'}
+              </button>
+            )}
+          </div>
+
           <div className="grid grid-cols-3 gap-2 pb-4 border-b border-stone-100 dark:border-stone-800 text-center">
             {['1. Basics', '2. Amenities', '3. Video & Contact'].map((label, idx) => (
               <div
@@ -4225,7 +4818,17 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   )}
                 </div>
 
-                <div className="pt-4 flex justify-end">
+                <div className="pt-4 flex flex-wrap items-center justify-between gap-2">
+                  {!editingResubmitStay ? (
+                    <button
+                      type="button"
+                      onClick={handleSaveDraftAndExit}
+                      disabled={savingDraft}
+                      className="px-4 py-2.5 bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-400/50 rounded-full text-xs font-bold hover:bg-amber-500/25 cursor-pointer disabled:opacity-50"
+                    >
+                      Save Draft &amp; Continue Later
+                    </button>
+                  ) : <span />}
                   <button
                     type="button"
                     onClick={() => {
@@ -5136,7 +5739,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </div>
                 )}
 
-                <div className="pt-4 flex justify-between">
+                <div className="pt-4 flex flex-wrap items-center justify-between gap-2">
                   <button
                     type="button"
                     onClick={() => setStep(2)}
@@ -5144,19 +5747,31 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   >
                     Back
                   </button>
-                  <button
-                    type="submit"
-                    disabled={creatingStay || videoUploadState.uploading || photoUploadState.uploading}
-                    className="px-6 py-2.5 bg-[#e4002b] text-white rounded-full text-xs font-extrabold hover:bg-[#c90026] shadow-lg cursor-pointer disabled:opacity-50"
-                  >
-                    {videoUploadState.uploading || photoUploadState.uploading
-                      ? 'Uploading Media...'
-                      : creatingStay
-                      ? 'Submitting...'
-                      : editingResubmitStay
-                      ? 'Save Changes & Resubmit for Review'
-                      : 'Submit Listing for Admin Review'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {!editingResubmitStay && (
+                      <button
+                        type="button"
+                        onClick={handleSaveDraftAndExit}
+                        disabled={savingDraft}
+                        className="px-4 py-2.5 bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-400/50 rounded-full text-xs font-bold hover:bg-amber-500/25 cursor-pointer disabled:opacity-50"
+                      >
+                        Save Draft
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={creatingStay || videoUploadState.uploading || photoUploadState.uploading}
+                      className="px-6 py-2.5 bg-[#e4002b] text-white rounded-full text-xs font-extrabold hover:bg-[#c90026] shadow-lg cursor-pointer disabled:opacity-50"
+                    >
+                      {videoUploadState.uploading || photoUploadState.uploading
+                        ? 'Uploading Media...'
+                        : creatingStay
+                        ? 'Submitting...'
+                        : editingResubmitStay
+                        ? 'Save Changes & Resubmit for Review'
+                        : 'Submit Listing for Admin Review'}
+                    </button>
+                  </div>
                 </div>
               </div>
             )}

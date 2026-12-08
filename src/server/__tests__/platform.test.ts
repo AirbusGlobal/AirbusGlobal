@@ -2507,16 +2507,34 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
     assert.equal(mediaRes.headers.get('access-control-allow-origin'), '*');
   });
 
-  it('32. Optional Adverts: pending -> atomic approval debit/credit (idempotent), insufficient balance block, decline with reason, strict expiry & extension', async () => {
+  it('32. Optional Adverts: instant atomic wallet debit/credit (no admin approval needed), idempotency, insufficient balance block, strict expiry & extension', async () => {
     const liveHostStay = db.getStays().find(s => (s.ownerEmail || '').toLowerCase() === 'owner@airbus.ke');
     assert.ok(liveHostStay);
 
-    // 1. Submit optional advert -> pending, KES 0 charged
     const hostBalStart = db.getWalletBalance('owner@airbus.ke');
     const adminBalStart = db.getWalletBalance('admin@airbus.ke');
-    const createAdRes = await apiJson<{ ad: any }>('/api/ads', {
+
+    // 1. Insufficient balance blocks advert creation atomically with no wallet changes
+    const hugeAdRes = await apiJson<{ error: string }>('/api/ads', {
       method: 'POST',
       token: hostToken,
+      body: {
+        stayId: liveHostStay.id,
+        title: 'Expensive Year Campaign',
+        days: 365,
+      },
+    });
+    assert.equal(hugeAdRes.status, 400);
+    assert.ok(hugeAdRes.data.error.toLowerCase().includes('insufficient'));
+    assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart);
+    assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart);
+
+    // 2. Valid 3-day advert (KES 300) activates immediately without admin approval, debits host once & credits Admin once (idempotent)
+    const idem = `ad_instant_${Date.now()}`;
+    const createAdRes = await apiJson<{ ad: any; walletBalance: number }>('/api/ads', {
+      method: 'POST',
+      token: hostToken,
+      headers: { 'Idempotency-Key': idem },
       body: {
         stayId: liveHostStay.id,
         title: 'Nairobi Weekend Escapes',
@@ -2526,66 +2544,27 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
     });
     assert.equal(createAdRes.status, 201);
     const adId = createAdRes.data.ad.id;
-    assert.equal(createAdRes.data.ad.status, 'pending');
-    assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart);
+    assert.equal(createAdRes.data.ad.status, 'active');
+    assert.equal(createAdRes.data.ad.amount_paid, 300);
+    assert.ok(createAdRes.data.ad.end_at > createAdRes.data.ad.start_at);
+    assert.equal(createAdRes.data.ad.end_at - createAdRes.data.ad.start_at, 3 * 864e5);
+    assert.equal(createAdRes.data.walletBalance, hostBalStart - 300);
+    assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart - 300);
+    assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart + 300);
 
-    // 2. Insufficient balance blocks approval atomically with no changes
-    const hugeAdRes = await apiJson<{ ad: any }>('/api/ads', {
+    // Duplicate idempotency retry does NOT double charge
+    const dupAdRes = await apiJson<{ ad: any }>('/api/ads', {
       method: 'POST',
       token: hostToken,
+      headers: { 'Idempotency-Key': idem },
       body: {
         stayId: liveHostStay.id,
-        title: 'Expensive Year Campaign',
-        days: 365,
+        title: 'Nairobi Weekend Escapes',
+        days: 3,
       },
     });
-    assert.equal(hugeAdRes.status, 201);
-    const failApprove = await apiJson<{ error: string }>(`/api/ads/${hugeAdRes.data.ad.id}/approve`, {
-      method: 'POST',
-      token: adminToken,
-      body: {},
-    });
-    assert.equal(failApprove.status, 400);
-    assert.ok(failApprove.data.error.toLowerCase().includes('insufficient'));
-    assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart);
-    assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart);
-
-    // Decline expensive ad -> requires reason, charges 0
-    const declineBad = await apiJson(`/api/ads/${hugeAdRes.data.ad.id}/reject`, {
-      method: 'POST',
-      token: adminToken,
-      body: { reason: '  ' },
-    });
-    assert.equal(declineBad.status, 400);
-    const declineOk = await apiJson<{ ad: any }>(`/api/ads/${hugeAdRes.data.ad.id}/reject`, {
-      method: 'POST',
-      token: adminToken,
-      body: { reason: 'Budget exceeds current campaign limit' },
-    });
-    assert.equal(declineOk.status, 200);
-    assert.equal(declineOk.data.ad.status, 'declined');
-    assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart);
-
-    // 3. Approve valid 3-day advert (KES 300) twice -> debits host once & credits Admin "Advert fee" once
-    const idem = `ad_app_${Date.now()}`;
-    const appAd1 = await apiJson<{ ad: any }>(`/api/ads/${adId}/approve`, {
-      method: 'POST',
-      token: adminToken,
-      headers: { 'Idempotency-Key': idem },
-      body: {},
-    });
-    assert.equal(appAd1.status, 200);
-    assert.equal(appAd1.data.ad.status, 'active');
-    assert.equal(appAd1.data.ad.amount_paid, 300);
-    assert.ok(appAd1.data.ad.end_at > appAd1.data.ad.start_at);
-    assert.equal(appAd1.data.ad.end_at - appAd1.data.ad.start_at, 3 * 864e5);
-
-    const appAd2 = await apiJson<{ ad: any }>(`/api/ads/${adId}/approve`, {
-      method: 'POST',
-      token: adminToken,
-      body: {},
-    });
-    assert.equal(appAd2.status, 200);
+    assert.ok(dupAdRes.status === 200 || dupAdRes.status === 201);
+    assert.equal(dupAdRes.data.ad.id, adId);
     assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart - 300);
     assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart + 300);
 
@@ -2596,7 +2575,7 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
     assert.equal(adminWalletRes.status, 200);
     assert.ok(adminWalletRes.data.entries.some(e => e.subPurpose === 'Advert fee' && e.amount === 300));
 
-    // 4. Strict duration expiry notifies host and asks for extension (new pending request)
+    // 3. Strict duration expiry notifies host; extending activates immediately when wallet has balance
     const adRef = (db as any).data.adRequests.find((a: any) => a.id === adId)!;
     adRef.end_at = Date.now() - 1000;
     adRef.expiresAt = adRef.end_at;
@@ -2619,7 +2598,7 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
       },
     });
     assert.equal(extRes.status, 201);
-    assert.equal(extRes.data.ad.status, 'pending');
+    assert.equal(extRes.data.ad.status, 'active');
     assert.equal(extRes.data.ad.extensionOfAdId, adId);
   });
 
@@ -3103,7 +3082,209 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
     assert.equal(db.getRaw().bookings.length, beforeBookings);
     assert.equal(db.getRaw().paymentRecords.length, beforePayments);
   });
+
+  it('36A. Admin session idle timeout enforces 60 minutes while host/guest keep 20 minutes', async () => {
+    const adminMe = await apiJson<{ session: any }>('/api/auth/me', { token: adminToken });
+    assert.equal(adminMe.status, 200);
+    assert.equal(adminMe.data.session?.idleTimeoutMs, 60 * 60 * 1000);
+
+    const hostMe = await apiJson<{ session: any }>('/api/auth/me', { token: hostToken });
+    assert.equal(hostMe.status, 200);
+    assert.equal(hostMe.data.session?.idleTimeoutMs, 20 * 60 * 1000);
+
+    const loginAdmin = await apiJson<{ session: any }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'kamalahari93@gmail.com', password: '2019xyz//' },
+    });
+    assert.equal(loginAdmin.status, 200);
+    assert.equal(loginAdmin.data.session?.idleTimeoutMs, 60 * 60 * 1000);
+  });
+
+  it('36B. Host Stay Drafts queue safely across blackouts, stay off public/admin queues & tier limits until submitted', async () => {
+    const createDraftRes = await apiJson<{ draft: any }>('/api/stays/drafts', {
+      method: 'POST',
+      token: hostToken,
+      body: {
+        draftStep: 2,
+        title: 'Kilimani Blackout-Safe Penthouse',
+        area: 'Kilimani',
+        landmark: 'Yaya Centre',
+        price: 12000,
+        beds: 3,
+        features: ['WiFi', 'Pool'],
+      },
+    });
+    assert.equal(createDraftRes.status, 201);
+    const draftId = createDraftRes.data.draft.id;
+    assert.ok(draftId.startsWith('draft_'));
+    assert.equal(createDraftRes.data.draft.draftStep, 2);
+
+    const patchDraftRes = await apiJson<{ draft: any }>(`/api/stays/drafts/${draftId}`, {
+      method: 'PATCH',
+      token: hostToken,
+      body: {
+        draftStep: 3,
+        whatsapp: '+254712345678',
+        description: 'Solar-backed quiet penthouse near Yaya Centre.',
+        images: ['https://images.unsplash.com/photo-1502672260266-1c1ef2d93688?auto=format&fit=crop&w=1200&q=80'],
+      },
+    });
+    assert.equal(patchDraftRes.status, 200);
+    assert.equal(patchDraftRes.data.draft.draftStep, 3);
+
+    const draftsRes = await apiJson<{ drafts: any[] }>('/api/stays/drafts', { token: hostToken });
+    assert.equal(draftsRes.status, 200);
+    assert.ok(draftsRes.data.drafts.some(d => d.id === draftId));
+
+    // Must NOT appear in public feed or my active submissions
+    const publicStays = await apiJson<{ stays: any[] }>('/api/stays');
+    assert.ok(!publicStays.data.stays.some(s => s.id === draftId));
+    const mySubs = await apiJson<{ stays: any[] }>('/api/stays/my-submissions', { token: hostToken });
+    assert.ok(!mySubs.data.stays.some(s => s.id === draftId));
+
+    // Submit draft -> moves to pending Admin review
+    const submitRes = await apiJson<{ stay: any }>(`/api/stays/drafts/${draftId}/submit`, {
+      method: 'POST',
+      token: hostToken,
+      body: {},
+    });
+    assert.equal(submitRes.status, 200);
+    assert.equal(submitRes.data.stay.moderationState, 'PENDING');
+
+    const draftsAfterSubmit = await apiJson<{ drafts: any[] }>('/api/stays/drafts', { token: hostToken });
+    assert.ok(!draftsAfterSubmit.data.drafts.some(d => d.id === draftId));
+
+    // Clean up test listing
+    await apiJson(`/api/stays/${draftId}`, { method: 'DELETE', token: hostToken });
+  });
+
+  it('36C. Admin Listings section approves live onto public feed or returns for amendment with host resubmit', async () => {
+    const createRes = await apiJson<{ stay: any }>('/api/stays', {
+      method: 'POST',
+      token: hostToken,
+      body: {
+        title: 'Lavington Garden Moderation Stay',
+        location: 'Lavington · near Lavington Mall',
+        lat: -1.2782,
+        lng: 36.7711,
+        price: 9500,
+        beds: 2,
+        description: 'Spacious townhouse in Lavington with high-speed WiFi.',
+        whatsapp: '+254712345678',
+        images: ['https://images.unsplash.com/photo-1502672260266-1c1ef2d93688?auto=format&fit=crop&w=1200&q=80'],
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const stayId = createRes.data.stay.id;
+    assert.equal(createRes.data.stay.moderationState, 'PENDING');
+
+    // Return for amendment -> requires reason
+    const amendRes = await apiJson<{ stay: any }>(`/api/admin/stays/${stayId}/moderate`, {
+      method: 'POST',
+      token: adminToken,
+      body: { action: 'reject', reason: 'Please add clearer balcony photo' },
+    });
+    assert.equal(amendRes.status, 200);
+    assert.equal(amendRes.data.stay.moderationState, 'DECLINED');
+    assert.equal(amendRes.data.stay.admin_feedback, 'Please add clearer balcony photo');
+
+    // Host edits & resubmits -> returns to PENDING
+    const resubmitRes = await apiJson<{ stay: any }>(`/api/stays/${stayId}/resubmit`, {
+      method: 'POST',
+      token: hostToken,
+      body: { title: 'Lavington Garden Moderation Stay Updated' },
+    });
+    assert.equal(resubmitRes.status, 200);
+    assert.equal(resubmitRes.data.stay.moderationState, 'PENDING');
+
+    // Admin approves -> appears live on public feed
+    const approveRes = await apiJson<{ stay: any }>(`/api/admin/stays/${stayId}/moderate`, {
+      method: 'POST',
+      token: adminToken,
+      body: { action: 'approve' },
+    });
+    assert.equal(approveRes.status, 200);
+    assert.equal(approveRes.data.stay.status, 'live');
+    assert.equal(approveRes.data.stay.isApprovedByAdmin, true);
+
+    const publicFeed = await apiJson<{ stays: any[] }>('/api/stays?limit=50');
+    assert.ok(publicFeed.data.stays.some(s => s.id === stayId));
+
+    await apiJson(`/api/stays/${stayId}`, { method: 'DELETE', token: hostToken });
+  });
+
+  it('36D. Host subscription payment deducts wallet accurately and Admin Wallet revenue excludes deposits & credits Trip Dating + Adverts + Subscriptions', async () => {
+    const uniq = Date.now().toString(36).toUpperCase();
+    const hostUsername = `SubAccuracyHost_${uniq}`;
+    const regHostRes = await apiJson<{ user: any; token: string }>('/api/auth/register', {
+      method: 'POST',
+      body: {
+        portal: 'owner',
+        username: hostUsername,
+        password: `Sub@${uniq}1!`,
+      },
+    });
+    assert.equal(regHostRes.status, 201);
+    const hostEmail = regHostRes.data.user.email;
+    const newHostToken = regHostRes.data.token;
+
+    // Seed KES 5,000 deposit via approved deposit -> deposits must NOT count as Admin revenue!
+    const adminBefore = await apiJson<any>('/api/admin/wallet/summary', { token: adminToken });
+    const revBefore = Number(adminBefore.data.revenueBalance ?? 0);
+
+    const depRes = await apiJson<{ payment: any }>('/api/wallet/deposit', {
+      method: 'POST',
+      token: newHostToken,
+      body: { amount: 5000, mpesaCode: `QSUB${uniq}`.slice(0, 10), purpose: 'OTHER' },
+    });
+    assert.equal(depRes.status, 201);
+    const appDepRes = await apiJson('/api/admin/payments/' + depRes.data.payment.id + '/approve', {
+      method: 'POST',
+      token: adminToken,
+      body: {},
+    });
+    assert.equal(appDepRes.status, 200);
+
+    const adminAfterDep = await apiJson<any>('/api/admin/wallet/summary', { token: adminToken });
+    assert.equal(Number(adminAfterDep.data.revenueBalance), revBefore, 'User deposit must NOT count as Admin Wallet revenue');
+
+    // Now host pays KES 1,000 Silver Monthly subscription -> host wallet becomes 4,000, Admin revenue increases by 1,000!
+    const subRes = await apiJson<{ subscription: any; walletBalance: number }>('/api/subscriptions/purchase', {
+      method: 'POST',
+      token: newHostToken,
+      body: { tier: 'Silver', billing: 'monthly', method: 'wallet' },
+    });
+    assert.equal(subRes.status, 201);
+    assert.equal(subRes.data.walletBalance, 4000);
+    assert.equal(db.getWalletBalance(hostEmail), 4000);
+
+    const adminAfterSub = await apiJson<any>('/api/admin/wallet/summary', { token: adminToken });
+    assert.equal(Number(adminAfterSub.data.revenueBalance), revBefore + 1000);
+
+    // Trip Dating unlock (KES 50) also credits Admin Wallet revenue with description
+    const tdFeed = await apiJson<{ profiles: any[] }>('/api/trip-dating/profiles');
+    if (tdFeed.data.profiles && tdFeed.data.profiles.length > 0) {
+      const targetProfileId = tdFeed.data.profiles[0].id;
+      const tdUnlockRes = await apiJson<any>('/api/trip-dating/unlock', {
+        method: 'POST',
+        token: newHostToken,
+        body: { profileId: targetProfileId },
+      });
+      assert.equal(tdUnlockRes.status, 200);
+      assert.equal(db.getWalletBalance(hostEmail), 3950);
+
+      const adminAfterTd = await apiJson<any>('/api/admin/wallet/summary', { token: adminToken });
+      assert.equal(Number(adminAfterTd.data.revenueBalance), revBefore + 1050);
+    }
+
+    // Verify breakdown API separates revenueTotal from depositsTotal accurately
+    const breakdownRes = await apiJson<any>('/api/admin/wallet/breakdown', { token: adminToken });
+    assert.equal(breakdownRes.status, 200);
+    assert.ok(breakdownRes.data.depositsTotal >= 5000);
+    assert.ok(breakdownRes.data.revenueTotal >= 1000);
+  });
 });
+
 
 
 

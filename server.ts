@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
-import { db, getOwnerEmail, hashPassword, verifyPassword, PLANS, SESSION_IDLE_TIMEOUT_MS, validatePasswordStrength } from './src/server/db';
+import { db, getOwnerEmail, hashPassword, verifyPassword, PLANS, SESSION_IDLE_TIMEOUT_MS, ADMIN_SESSION_IDLE_TIMEOUT_MS, validatePasswordStrength } from './src/server/db';
 import { User, Stay, StayCategory, Booking, ChatThread, ChatMessage, PaymentRecordType, PaymentRecordMethod, ShortIntentType } from './src/types';
 import { audioLibraryService } from './src/server/services/audioLibraryService';
 import { CHUNK_UPLOADS_DIR, mediaProcessingService, VIDEOS_OUTPUT_DIR } from './src/server/services/mediaProcessingService';
@@ -914,7 +914,15 @@ app.post('/api/auth/login', (req, res) => {
         });
         loginRateLimitMap.delete(`login_${clientIp}`);
         const { passwordHash, ...safeUser } = user as any;
-        return res.json({ user: safeUser, token });
+        return res.json({
+          user: safeUser,
+          token,
+          session: {
+            portal,
+            role: user.role,
+            idleTimeoutMs: user.role === 'admin' ? ADMIN_SESSION_IDLE_TIMEOUT_MS : SESSION_IDLE_TIMEOUT_MS,
+          },
+        });
       } catch (err: any) {
         return res.status(401).json({
           error: err.message || 'Invalid credentials.',
@@ -945,7 +953,15 @@ app.post('/api/auth/login', (req, res) => {
     const sessionPortal = user.role === 'admin' ? 'admin' : user.role === 'owner' ? 'owner' : 'guest';
     const session = db.createAuthSession(user, sessionPortal);
     const { passwordHash, ...safeUser } = user;
-    return res.json({ user: safeUser, token: session.token });
+    return res.json({
+      user: safeUser,
+      token: session.token,
+      session: {
+        portal: session.portal,
+        role: session.role,
+        idleTimeoutMs: session.idleTimeoutMs || (session.role === 'admin' ? ADMIN_SESSION_IDLE_TIMEOUT_MS : SESSION_IDLE_TIMEOUT_MS),
+      },
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Server error' });
   }
@@ -1008,7 +1024,7 @@ app.post('/api/auth/ping', (req, res) => {
   const touched = db.touchAuthSession(token);
   if (!touched) {
     return res.status(401).json({
-      error: 'Session expired due to 20 minutes of inactivity. Please log in again.',
+      error: 'Session expired due to inactivity. Please log in again.',
       code: 'SESSION_IDLE_EXPIRED',
     });
   }
@@ -1030,14 +1046,17 @@ app.get('/api/auth/me', (req, res) => {
   if (!state.user || !state.session) {
     return res.status(401).json({
       error: state.idleExpired
-        ? 'Session expired due to 20 minutes of inactivity. Please log in again.'
+        ? 'Session expired due to inactivity. Please log in again.'
         : 'Not authenticated',
       code: state.idleExpired ? 'SESSION_IDLE_EXPIRED' : 'UNAUTHENTICATED',
     });
   }
   const user = state.user as any;
   const { passwordHash, ...safeUser } = user;
-  const idleTimeoutMs = state.session.idleTimeoutMs || SESSION_IDLE_TIMEOUT_MS;
+  const isAdminSession = state.session.role === 'admin' || state.session.portal === 'admin';
+  const idleTimeoutMs = isAdminSession
+    ? Math.max(state.session.idleTimeoutMs || 0, ADMIN_SESSION_IDLE_TIMEOUT_MS)
+    : state.session.idleTimeoutMs || SESSION_IDLE_TIMEOUT_MS;
   const idleRemainingMs = Math.max(0, idleTimeoutMs - (Date.now() - (state.session.lastActiveAt || state.session.createdAt)));
   return res.json({
     user: safeUser,
@@ -1183,6 +1202,94 @@ app.get('/api/stays/my-submissions', (req, res) => {
   if (!user) return res.status(401).json({ error: 'Authentication required.' });
   const stays = db.getMyStays(user.email);
   return res.json({ stays });
+});
+
+// Host Drafts (Electricity blackout & session recovery queue — must stay before /api/stays/:id)
+app.get('/api/stays/drafts', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  if (user.role !== 'owner' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only hosts and admins can access listing drafts.' });
+  }
+  const drafts = db.getStayDraftsByOwner(user.email);
+  return res.json({ drafts });
+});
+
+app.post('/api/stays/drafts', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  if (user.role !== 'owner' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only hosts and admins can save listing drafts.' });
+  }
+  try {
+    const draft = db.saveStayDraft(user.email, req.body || {});
+    return res.status(201).json({ draft });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || 'Could not save listing draft.' });
+  }
+});
+
+app.patch('/api/stays/drafts/:id', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  if (user.role !== 'owner' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only hosts and admins can update listing drafts.' });
+  }
+  try {
+    const draft = db.saveStayDraft(user.email, { ...(req.body || {}), id: req.params.id });
+    return res.json({ draft });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || 'Could not update listing draft.' });
+  }
+});
+
+app.delete('/api/stays/drafts/:id', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  if (user.role !== 'owner' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only hosts and admins can delete listing drafts.' });
+  }
+  try {
+    const deleted = db.deleteStayDraft(req.params.id, user.email, user.role === 'admin');
+    if (!deleted) return res.status(404).json({ error: 'Draft not found.' });
+    return res.json({ deleted: true, id: req.params.id });
+  } catch (err: any) {
+    return res.status(403).json({ error: err.message || 'Unauthorized' });
+  }
+});
+
+app.post('/api/stays/drafts/:id/submit', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  if (user.role !== 'owner' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only hosts and admins can submit listing drafts.' });
+  }
+  if (user.role !== 'admin') {
+    const plan = db.getHostPlan(user.email);
+    if (plan.status !== 'active' || (plan.expiresAt > 0 && Date.now() > plan.expiresAt)) {
+      return res.status(403).json({
+        error: 'An active hosting subscription is required to submit a draft listing for admin approval.',
+      });
+    }
+    const myActiveStays = db
+      .getRaw()
+      .stays.filter(s => s.ownerEmail === user.email && s.status !== 'draft' && s.publishState !== 'DRAFT');
+    const tierLimit = PLANS[plan.tier]?.l || 3;
+    if (myActiveStays.length >= tierLimit) {
+      return res.status(403).json({
+        error: `Your ${plan.tier} plan limit of ${tierLimit} active listings has been reached. Upgrade to Diamond or Gold for more listings.`,
+      });
+    }
+  }
+  try {
+    const stay = db.submitStayDraft(req.params.id, user.email, user.role === 'admin', req.body || {});
+    return res.json({
+      stay,
+      message: 'Draft submitted for Admin Review. Your listing will go live once approved.',
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || 'Could not submit draft listing.' });
+  }
 });
 
 app.get('/api/stays/check-live/:id', (req, res) => {
@@ -1498,7 +1605,9 @@ app.post('/api/stays', (req, res) => {
       });
     }
 
-    const myStays = db.getRaw().stays.filter(s => s.ownerEmail === user.email);
+    const myStays = db
+      .getRaw()
+      .stays.filter(s => s.ownerEmail === user.email && s.status !== 'draft' && s.publishState !== 'DRAFT');
     const tierLimit = PLANS[plan.tier]?.l || 3;
     if (myStays.length >= tierLimit) {
       return res.status(403).json({
@@ -2914,7 +3023,7 @@ app.get('/api/admin/overview', (req, res) => {
   if (!user) return;
 
   const raw = db.getRaw();
-  const stays = raw.stays;
+  const stays = raw.stays.filter(s => s.status !== 'draft' && s.publishState !== 'DRAFT');
   const users = raw.users.map(({ passwordHash, ...u }: any) => u);
   const payments = db.getPaymentRecords({});
   const paymentCounts = db.getAdminPaymentCounts();
@@ -3815,6 +3924,7 @@ app.get('/api/wallet/stream', (req, res) => {
   res.flushHeaders?.();
 
   const targetEmail = state.user.email.toLowerCase();
+  const isAdminViewer = state.user.role === 'admin';
   const initialWallet = db.getWalletRecord(targetEmail);
   res.write(
     `event: wallet_update\ndata: ${JSON.stringify({
@@ -3827,14 +3937,36 @@ app.get('/api/wallet/stream', (req, res) => {
   );
 
   const unsubscribeWallet = db.subscribeWalletUpdates(payload => {
-    if (payload.email === targetEmail) {
+    if (
+      payload.email === targetEmail ||
+      (isAdminViewer && payload.email === MPESA_CONFIG.ADMIN_WALLET_ID)
+    ) {
       res.write(`event: wallet_update\ndata: ${JSON.stringify(payload)}\n\n`);
     }
   });
 
   const unsubscribePayment = db.subscribePaymentUpdates(evt => {
-    if (state.user?.role === 'admin' || evt.targetEmail === targetEmail) {
+    if (isAdminViewer || evt.targetEmail === targetEmail) {
       res.write(`event: payment_update\ndata: ${JSON.stringify(evt)}\n\n`);
+    }
+  });
+
+  const unsubscribeActivity = db.subscribeActivityUpdates(evt => {
+    const p = evt.payload || {};
+    const targetMatches =
+      p.targetEmail === targetEmail ||
+      p.ownerEmail === targetEmail ||
+      p.ownerId === targetEmail ||
+      p.hostEmail === targetEmail ||
+      p.email === targetEmail;
+    const isGlobalEvent = [
+      'stay_approved',
+      'stay_moderated',
+      'advert_activated',
+      'trip_dating_approved',
+    ].includes(evt.kind);
+    if (isAdminViewer || targetMatches || isGlobalEvent) {
+      res.write(`event: activity_update\ndata: ${JSON.stringify(evt)}\n\n`);
     }
   });
 
@@ -3845,6 +3977,7 @@ app.get('/api/wallet/stream', (req, res) => {
       clearInterval(keepalive);
       unsubscribeWallet();
       unsubscribePayment();
+      unsubscribeActivity();
       res.end();
       return;
     }
@@ -3855,6 +3988,7 @@ app.get('/api/wallet/stream', (req, res) => {
     clearInterval(keepalive);
     unsubscribeWallet();
     unsubscribePayment();
+    unsubscribeActivity();
   });
 });
 
@@ -4489,65 +4623,35 @@ app.post('/api/ads', async (req, res) => {
     return res.status(400).json({ error: 'Listing selection and advert headline title are required.' });
   }
 
-  if (payNow) {
-    const idemKey = (req.headers['idempotency-key'] as string) || req.body?.idempotencyKey;
-    try {
-      const out = await walletMutex.withWalletLock([user.email, MPESA_CONFIG.ADMIN_WALLET_ID], () =>
-        db.runWithIdempotency(
-          idemKey,
-          () => {
-            const result = db.createAndPayAdRequest({
-              advertiserEmail: user.email,
-              stayId: String(stayId),
-              title: String(title),
-              description: String(description || ''),
-              imageUrl: imageUrl ? String(imageUrl) : undefined,
-              targetUrl: targetUrl ? String(targetUrl) : undefined,
-              contactPhone: contactPhone ? String(contactPhone) : undefined,
-              tag: tag ? String(tag) : undefined,
-              days: Number(days) || 3,
-              extensionOfAdId: extensionOfAdId ? String(extensionOfAdId) : undefined,
-            });
-            return {
-              ad: result.ad,
-              walletBalance: result.walletBalance,
-              message: `Advert paid (KES ${result.ad.totalAmount.toLocaleString()}) and activated on listing footer & related Shorts for ${result.ad.days} day(s).`,
-            };
-          },
-          201
-        )
-      );
-      return res.status(out.status || 201).json(out.response);
-    } catch (err: any) {
-      return res.status(400).json({ error: err.message });
-    }
-  }
-
-  if (user.role === 'owner') {
-    try {
-      db.assertHostSubscriptionActive(user.email);
-    } catch (err: any) {
-      return res.status(403).json({ error: err.message });
-    }
-  }
-
+  // Instant atomic advert billing: debits advertiser's personal wallet & credits Admin Wallet immediately without admin approval
+  const idemKey = (req.headers['idempotency-key'] as string) || req.body?.idempotencyKey;
   try {
-    const ad = db.createAdRequest({
-      advertiserEmail: user.email,
-      stayId: String(stayId),
-      title: String(title),
-      description: String(description || ''),
-      imageUrl: imageUrl ? String(imageUrl) : undefined,
-      targetUrl: targetUrl ? String(targetUrl) : undefined,
-      contactPhone: contactPhone ? String(contactPhone) : undefined,
-      tag: tag ? String(tag) : undefined,
-      days: Number(days) || 3,
-      extensionOfAdId: extensionOfAdId ? String(extensionOfAdId) : undefined,
-    });
-    return res.status(201).json({
-      ad,
-      message: 'Advert submitted for Admin approval. Your wallet will only be billed when approved.',
-    });
+    const out = await walletMutex.withWalletLock([user.email, MPESA_CONFIG.ADMIN_WALLET_ID], () =>
+      db.runWithIdempotency(
+        idemKey,
+        () => {
+          const result = db.createAndPayAdRequest({
+            advertiserEmail: user.email,
+            stayId: String(stayId),
+            title: String(title),
+            description: String(description || ''),
+            imageUrl: imageUrl ? String(imageUrl) : undefined,
+            targetUrl: targetUrl ? String(targetUrl) : undefined,
+            contactPhone: contactPhone ? String(contactPhone) : undefined,
+            tag: tag ? String(tag) : undefined,
+            days: Number(days) || 3,
+            extensionOfAdId: extensionOfAdId ? String(extensionOfAdId) : undefined,
+          });
+          return {
+            ad: result.ad,
+            walletBalance: result.walletBalance,
+            message: `Advert paid (KES ${result.ad.totalAmount.toLocaleString()}) and activated on listing footer & related Shorts for ${result.ad.days} day(s).`,
+          };
+        },
+        201
+      )
+    );
+    return res.status(out.status || 201).json(out.response);
   } catch (err: any) {
     return res.status(400).json({ error: err.message });
   }
@@ -4727,6 +4831,20 @@ app.get('/api/realtime/feed', (req, res) => {
         })
       : () => {};
 
+  const unsubscribeActivity = db.subscribeActivityUpdates(evt => {
+    if (
+      [
+        'stay_approved',
+        'stay_moderated',
+        'advert_activated',
+        'subscription_purchased',
+        'trip_dating_approved',
+      ].includes(evt.kind)
+    ) {
+      res.write(`event: activity_update\ndata: ${JSON.stringify(evt)}\n\n`);
+    }
+  });
+
   const keepalive = setInterval(() => {
     res.write(': keepalive\n\n');
   }, 25000);
@@ -4735,6 +4853,7 @@ app.get('/api/realtime/feed', (req, res) => {
     clearInterval(keepalive);
     unsubscribe();
     unsubscribeCounts();
+    unsubscribeActivity();
   });
 });
 
@@ -5437,8 +5556,15 @@ async function startServer() {
       await viteBuild();
     }
 
-    app.use(express.static(distPath));
-    app.use('/AirbusGlobal', express.static(distPath));
+    const setDistHeaders = (res: express.Response, filePath: string) => {
+      if (filePath.endsWith('index.html')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      }
+    };
+    app.use(express.static(distPath, { setHeaders: setDistHeaders }));
+    app.use('/AirbusGlobal', express.static(distPath, { setHeaders: setDistHeaders }));
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/')) {
         return res.status(404).json({ error: 'API route not found.' });
@@ -5446,6 +5572,7 @@ async function startServer() {
       if (req.path.startsWith('/assets/') || req.path.startsWith('/AirbusGlobal/assets/')) {
         return res.status(404).type('text/plain').send('Asset not found');
       }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       return res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }

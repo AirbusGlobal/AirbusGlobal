@@ -69,7 +69,7 @@ export interface AuthSession {
 }
 
 export type StayCategory = 'Silver' | 'Diamond' | 'Gold';
-export type ListingStatus = 'live' | 'PUBLISHED' | 'review' | 'paused' | 'expired' | 'delisted';
+export type ListingStatus = 'draft' | 'live' | 'PUBLISHED' | 'review' | 'paused' | 'expired' | 'delisted';
 export type ModerationState = 'PENDING' | 'APPROVED' | 'DECLINED';
 export type PublishState = 'DRAFT' | 'PENDING_REVIEW' | 'PUBLISHED' | 'DECLINED';
 
@@ -156,6 +156,9 @@ export interface Stay {
   area: number;
   category: StayCategory;
   status: ListingStatus;
+  draftStep?: number;
+  draftSavedAt?: number;
+  updatedAt?: number;
   features: string[];
   customAmenitiesByCategory?: Record<string, string[]>;
   highlights?: string[];

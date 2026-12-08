@@ -136,10 +136,14 @@ export const DEFAULT_SETTINGS: PlatformSettings = {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'airbus-db.json');
 
-// Strict 20-minute inactivity timeout (configurable via env for verification tests)
+// Strict 20-minute inactivity timeout for standard accounts, 60-minute for admins (configurable via env)
 export const SESSION_IDLE_TIMEOUT_MS = Math.max(
   5000,
   Number(process.env.SESSION_IDLE_TIMEOUT_MS) || 20 * 60 * 1000
+);
+export const ADMIN_SESSION_IDLE_TIMEOUT_MS = Math.max(
+  5000,
+  Number(process.env.ADMIN_SESSION_IDLE_TIMEOUT_MS) || 60 * 60 * 1000
 );
 
 export { PLANS, AMENITY_GROUPS };
@@ -1858,6 +1862,12 @@ class DatabaseStore {
     adminWalletBalance?: number;
     updatedAt: number;
   }) => void>();
+  private activityListeners = new Set<(event: {
+    id: string;
+    kind: string;
+    payload: any;
+    ts: number;
+  }) => void>();
   private paymentIndexById = new Map<string, PaymentRecord>();
   private paymentIndexByCode = new Map<string, PaymentRecord>();
   private userByEmailIndex = new Map<string, User>();
@@ -1937,6 +1947,31 @@ class DatabaseStore {
         fn(evt);
       } catch (err) {
         logger.warn('feed_listener_error', { error: String(err) });
+      }
+    });
+  }
+
+  public subscribeActivityUpdates(
+    listener: (event: { id: string; kind: string; payload: any; ts: number }) => void
+  ): () => void {
+    this.activityListeners.add(listener);
+    return () => {
+      this.activityListeners.delete(listener);
+    };
+  }
+
+  public emitActivityUpdate(kind: string, payload: any = {}) {
+    const evt = {
+      id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      kind,
+      payload,
+      ts: Date.now(),
+    };
+    this.activityListeners.forEach(fn => {
+      try {
+        fn(evt);
+      } catch (err) {
+        logger.warn('activity_listener_error', { error: String(err) });
       }
     });
   }
@@ -2526,6 +2561,153 @@ class DatabaseStore {
         auditLogsNormalized: this.data.auditLogs.length,
       });
     }
+
+    // Migration v9: Route any historical approved Trip Dating M-Pesa unlocks into admin@airbus.ke
+    // & Admin Wallet SERVICE_REVENUE ledger with accurate descriptions, and verify revenue ledger sync.
+    const migrationV9 = 'v9_trip_dating_admin_wallet_revenue_sync';
+    if (!this.data.appliedMigrations.some(m => m.id === migrationV9)) {
+      const prevAdminBalV9 = this.getWalletBalance(MPESA_CONFIG.ADMIN_WALLET_ID);
+      const prevTreasuryBalV9 = this.data.walletRecords?.['treasury']?.balance ?? 0;
+      const syncedRequestIds: string[] = [];
+
+      if (!this.data.paymentRecords) this.data.paymentRecords = [];
+      if (!this.data.payments) this.data.payments = [];
+      if (!this.data.walletTransactions) this.data.walletTransactions = [];
+      if (!this.data.ledgerEntries) this.data.ledgerEntries = [];
+      if (!this.data.admin_wallet_entries) this.data.admin_wallet_entries = [];
+
+      const approvedTdReqs = (this.data.tripDatingPaymentRequests || []).filter(r => r.status === 'approved');
+      for (const req of approvedTdReqs) {
+        const payId = `pay_td_${req.id}`;
+        const code = String(req.transactionCode || req.id).trim().toUpperCase();
+        const alreadyInAdminEntries = this.data.admin_wallet_entries.some(
+          e =>
+            e.sourceKind === 'SERVICE_REVENUE' &&
+            e.purpose === 'TRIP_DATING' &&
+            (e.relatedPaymentId === payId || e.paymentCode.toUpperCase() === code)
+        );
+        if (alreadyInAdminEntries) continue;
+
+        const amt = Math.floor(Number(req.amount || 50));
+        const ts = Number(req.reviewedAt || req.createdAt || Date.now());
+        const payer = this.findUserByEmail(req.userEmail || '');
+        const payerEmail = (req.userEmail || 'guest@airbus.ke').toLowerCase().trim();
+        const adminEmail = req.reviewedBy || MPESA_CONFIG.ADMIN_WALLET_ID;
+        const adminWallet = this.ensureWallet(MPESA_CONFIG.ADMIN_WALLET_ID);
+        adminWallet.balance = Math.floor(adminWallet.balance) + amt;
+        adminWallet.lifetimeEarnings = (adminWallet.lifetimeEarnings || 0) + amt;
+        adminWallet.updatedAt = ts;
+        this.data.wallets[MPESA_CONFIG.ADMIN_WALLET_ID] = adminWallet.balance;
+
+        if (this.data.walletRecords?.['treasury'] && this.data.walletRecords['treasury'].balance >= amt) {
+          this.data.walletRecords['treasury'].balance -= amt;
+          this.data.walletRecords['treasury'].lifetimeEarnings = Math.max(
+            0,
+            (this.data.walletRecords['treasury'].lifetimeEarnings || 0) - amt
+          );
+        }
+
+        const pr: PaymentRecord = {
+          id: payId,
+          userId: payerEmail,
+          user_id: payerEmail,
+          userRole: payer?.role || 'guest',
+          userName: payer?.username || payer?.name || payerEmail,
+          hostEmail: payerEmail,
+          type: 'trip_dating',
+          kind: 'trip_dating',
+          method: 'mpesa_manual',
+          amountSc: amt,
+          amount_sc: amt,
+          amountKes: amt,
+          amount_kes: amt,
+          amount: amt,
+          approvedAmount: amt,
+          walletPurpose: 'TRIP_DATING',
+          approvedBy: adminEmail,
+          approvedAt: ts,
+          status: 'approved',
+          canonicalStatus: PaymentStatus.APPROVED,
+          referenceId: req.profileId,
+          reference_id: req.profileId,
+          reference: code,
+          mpesaCode: code,
+          createdAt: req.createdAt || ts,
+          created_at: req.createdAt || ts,
+          updatedAt: ts,
+          updated_at: ts,
+        };
+        if (!this.data.paymentRecords.some(p => p.id === payId)) {
+          this.data.paymentRecords.unshift(pr);
+          this.data.payments.unshift(pr);
+        }
+        const txId = `wtx_td_${req.id}`;
+        if (!this.data.walletTransactions.some(t => t.id === txId)) {
+          this.data.walletTransactions.unshift({
+            id: txId,
+            walletId: MPESA_CONFIG.ADMIN_WALLET_ID,
+            wallet_id: MPESA_CONFIG.ADMIN_WALLET_ID,
+            direction: 'credit',
+            amount: amt,
+            amountSc: amt,
+            amount_sc: amt,
+            type: 'trip_dating_income',
+            reference: req.id,
+            relatedPaymentId: payId,
+            related_payment_id: payId,
+            note: `Trip Dating fee (${code}) for "${req.profileName}" from ${payerEmail}`,
+            createdAt: ts,
+            created_at: ts,
+          });
+        }
+        const fiscalYear = getEATParts(ts).year;
+        this.data.ledgerEntries.unshift({
+          id: `ledg_td_${req.id}`,
+          fromWallet: payerEmail,
+          toWallet: MPESA_CONFIG.ADMIN_WALLET_ID,
+          amount: amt,
+          type: 'trip_dating',
+          referenceId: req.profileId,
+          paymentCode: code,
+          purpose: 'TRIP_DATING',
+          fiscalYear,
+          depositorName: payer?.name || payer?.username || payerEmail,
+          depositorRole: payer?.role || 'guest',
+          approvingAdmin: adminEmail,
+          description: `Trip Dating fee · Contact unlock for ${req.profileName} (${code})`,
+          createdAt: ts,
+        });
+        this.recordAdminWalletEntry({
+          id: `awe_${payId}`,
+          sourceKind: 'SERVICE_REVENUE',
+          depositorName: payer?.name || payer?.username || payerEmail,
+          depositorId: payerEmail,
+          depositorRole: payer?.role || 'guest',
+          timestampUtc: ts,
+          fiscalYear,
+          paymentCode: code,
+          amount: amt,
+          purpose: 'TRIP_DATING',
+          subPurpose: 'Trip Dating fee',
+          approvingAdmin: adminEmail,
+          description: `Trip Dating fee · Unlock "${req.profileName}" by ${payerEmail} (${code})`,
+          relatedPaymentId: payId,
+        });
+        syncedRequestIds.push(req.id);
+      }
+
+      this.data.appliedMigrations.push({
+        id: migrationV9,
+        appliedAt: Date.now(),
+        snapshot: { prevAdminBalV9, prevTreasuryBalV9, syncedRequestIds },
+      });
+      this.rebuildPaymentIndexes();
+      this.save();
+      logger.info('migration_applied', {
+        migrationId: migrationV9,
+        syncedTripDatingCount: syncedRequestIds.length,
+      });
+    }
   }
 
   public rollbackMigration(migrationId: string): boolean {
@@ -2638,6 +2820,26 @@ class DatabaseStore {
         }
       });
     }
+    if (Array.isArray(snap?.syncedRequestIds) && snap.syncedRequestIds.length > 0) {
+      const rmSet = new Set<string>(snap.syncedRequestIds);
+      this.data.paymentRecords = (this.data.paymentRecords || []).filter(p => !rmSet.has(String(p.id).replace(/^pay_td_/, '')));
+      this.data.payments = (this.data.payments || []).filter(p => !rmSet.has(String(p.id).replace(/^pay_td_/, '')));
+      this.data.walletTransactions = (this.data.walletTransactions || []).filter(t => !rmSet.has(String(t.id).replace(/^wtx_td_/, '')));
+      this.data.ledgerEntries = (this.data.ledgerEntries || []).filter(l => !rmSet.has(String(l.id).replace(/^ledg_td_/, '')));
+      this.data.admin_wallet_entries = (this.data.admin_wallet_entries || []).filter(
+        e => !rmSet.has(String(e.id).replace(/^awe_pay_td_/, ''))
+      );
+      if (typeof snap.prevAdminBalV9 === 'number') {
+        const aw = this.ensureWallet(MPESA_CONFIG.ADMIN_WALLET_ID);
+        aw.balance = snap.prevAdminBalV9;
+        this.data.wallets[MPESA_CONFIG.ADMIN_WALLET_ID] = snap.prevAdminBalV9;
+      }
+      if (typeof snap.prevTreasuryBalV9 === 'number' && this.data.walletRecords?.['treasury']) {
+        this.data.walletRecords['treasury'].balance = snap.prevTreasuryBalV9;
+      }
+      this.rebuildAdminWalletRollups();
+      this.rebuildPaymentIndexes();
+    }
     this.data.appliedMigrations.splice(idx, 1);
     this.rebuildAuthIndexes();
     this.invalidateFeedCache();
@@ -2730,6 +2932,7 @@ class DatabaseStore {
         console.warn('Wallet listener error:', err);
       }
     });
+    this.emitActivityUpdate('wallet_update', payload);
   }
 
   public subscribePaymentUpdates(
@@ -2776,6 +2979,14 @@ class DatabaseStore {
       } catch (err) {
         console.warn('Payment listener error:', err);
       }
+    });
+    this.emitActivityUpdate(eventType, {
+      targetEmail,
+      paymentId: payment.id,
+      type: payment.type || payment.kind,
+      status: payment.status,
+      walletBalance: balances?.walletBalance,
+      adminWalletBalance: balances?.adminWalletBalance,
     });
   }
 
@@ -4111,6 +4322,7 @@ class DatabaseStore {
     if (!this.data.authSessions) this.data.authSessions = {};
     const token = `sess_${portal}_${crypto.randomUUID()}`;
     const now = Date.now();
+    const isAdminSession = user.role === 'admin' || portal === 'admin';
     const session: AuthSession = {
       token,
       userId: user.id,
@@ -4120,7 +4332,7 @@ class DatabaseStore {
       role: user.role,
       createdAt: now,
       lastActiveAt: now,
-      idleTimeoutMs: SESSION_IDLE_TIMEOUT_MS,
+      idleTimeoutMs: isAdminSession ? ADMIN_SESSION_IDLE_TIMEOUT_MS : SESSION_IDLE_TIMEOUT_MS,
       expiresAt: now + 30 * 864e5,
     };
     this.data.authSessions[token] = session;
@@ -4140,7 +4352,14 @@ class DatabaseStore {
     }
 
     const now = Date.now();
-    const idleLimit = sess.idleTimeoutMs || SESSION_IDLE_TIMEOUT_MS;
+    const isAdminSess = sess.role === 'admin' || sess.portal === 'admin';
+    const expectedLimit = isAdminSess ? ADMIN_SESSION_IDLE_TIMEOUT_MS : SESSION_IDLE_TIMEOUT_MS;
+    const idleLimit = isAdminSess
+      ? Math.max(sess.idleTimeoutMs || 0, expectedLimit)
+      : sess.idleTimeoutMs || SESSION_IDLE_TIMEOUT_MS;
+    if (isAdminSess && sess.idleTimeoutMs !== idleLimit) {
+      sess.idleTimeoutMs = idleLimit;
+    }
     const lastAct = sess.lastActiveAt || sess.createdAt || now;
 
     if (sess.expiresAt <= now) {
@@ -4181,7 +4400,10 @@ class DatabaseStore {
   } | null {
     const state = this.getSessionState(token, { touch: true, forceSave: true });
     if (!state.user || !state.session) return null;
-    const idleTimeoutMs = state.session.idleTimeoutMs || SESSION_IDLE_TIMEOUT_MS;
+    const isAdminSess = state.session.role === 'admin' || state.session.portal === 'admin';
+    const idleTimeoutMs = isAdminSess
+      ? Math.max(state.session.idleTimeoutMs || 0, ADMIN_SESSION_IDLE_TIMEOUT_MS)
+      : state.session.idleTimeoutMs || SESSION_IDLE_TIMEOUT_MS;
     return {
       session: state.session,
       idleTimeoutMs,
@@ -5028,6 +5250,7 @@ class DatabaseStore {
   }
 
   public isStayApprovedPublic(s: Stay): boolean {
+    if (s.status === 'draft' || s.publishState === 'DRAFT') return false;
     if (s.isDelisted) return false;
     if (s.moderationState && s.moderationState !== 'APPROVED') return false;
     if (s.moderationStatus && s.moderationStatus !== 'approved') return false;
@@ -5331,12 +5554,283 @@ class DatabaseStore {
   public getMyStays(ownerEmail: string): Stay[] {
     const clean = ownerEmail.trim().toLowerCase();
     return (this.data.stays || [])
-      .filter(s => (s.ownerEmail || s.owner || '').toLowerCase() === clean)
+      .filter(s => (s.ownerEmail || s.owner || '').toLowerCase() === clean && s.status !== 'draft' && s.publishState !== 'DRAFT')
       .map(s => this.hydrateStayAudio({ ...s, isVerified: s.isVerified !== false }))
       .sort((a, b) => {
         const diff = (b.createdAt || 0) - (a.createdAt || 0);
         return diff !== 0 ? diff : b.id.localeCompare(a.id);
       });
+  }
+
+  public getStayDraftsByOwner(ownerEmail: string): Stay[] {
+    const clean = ownerEmail.trim().toLowerCase();
+    return (this.data.stays || [])
+      .filter(s => (s.ownerEmail || s.owner || '').toLowerCase() === clean && (s.status === 'draft' || s.publishState === 'DRAFT'))
+      .map(s => this.hydrateStayAudio({ ...s, isVerified: s.isVerified !== false }))
+      .sort((a, b) => {
+        const diff = (b.draftSavedAt || b.updatedAt || b.createdAt || 0) - (a.draftSavedAt || a.updatedAt || a.createdAt || 0);
+        return diff !== 0 ? diff : b.id.localeCompare(a.id);
+      });
+  }
+
+  public saveStayDraft(ownerEmail: string, payload: Partial<Stay> & { id?: string; draftStep?: number }): Stay {
+    const cleanEmail = ownerEmail.trim().toLowerCase();
+    const actor = this.findUserByEmail(cleanEmail);
+    if (!actor) throw new Error('Account not found.');
+
+    this.assertNoBlobUrls([
+      payload.videoUrl,
+      payload.thumbnailUrl,
+      ...(payload.images || []),
+      payload.media?.video?.url,
+      ...(payload.media?.photos?.map(p => p.url) || []),
+    ]);
+
+    const now = Date.now();
+    const cleanDescription = typeof payload.description === 'string' ? stripHtmlTags(payload.description).trim() : '';
+    const existingId = typeof payload.id === 'string' ? payload.id.trim() : '';
+    const existing = existingId
+      ? (this.data.stays || []).find(
+          s => s.id === existingId && (s.status === 'draft' || s.publishState === 'DRAFT')
+        )
+      : undefined;
+
+    if (existing) {
+      if ((existing.ownerEmail || existing.owner || '').toLowerCase() !== cleanEmail && actor.role !== 'admin') {
+        throw new Error('Unauthorized to edit this draft.');
+      }
+      const { id: _id, createdAt: _createdAt, status: _status, publishState: _pub, isApprovedByAdmin: _app, ...safeUpdates } = payload as any;
+      Object.assign(existing, safeUpdates);
+      if (typeof payload.description === 'string') {
+        existing.description = cleanDescription;
+      }
+      if (!payload.media && Array.isArray(payload.images)) {
+        existing.media = {
+          video: existing.media?.video || null,
+          photos: payload.images.map((url: string, idx: number) => ({ url, order: idx, isCover: idx === 0 })),
+        };
+      }
+      if (!payload.media && typeof payload.videoUrl === 'string' && payload.videoUrl.trim()) {
+        existing.media = {
+          photos: existing.media?.photos || [],
+          video: {
+            url: payload.videoUrl.trim(),
+            thumbnail: existing.thumbnailUrl || existing.images?.[0] || '',
+            duration: 60,
+            size: 15000000,
+          },
+        };
+      }
+      const sanitized = this.sanitizeCustomAmenitiesByCategory(existing.customAmenitiesByCategory, existing.features);
+      existing.customAmenitiesByCategory = sanitized.customAmenitiesByCategory;
+      existing.features = sanitized.features;
+      existing.status = 'draft';
+      existing.publishState = 'DRAFT';
+      existing.isApprovedByAdmin = false;
+      existing.draftStep = Math.min(4, Math.max(1, Number(payload.draftStep || existing.draftStep || 1)));
+      existing.draftSavedAt = now;
+      existing.updatedAt = now;
+      this.normalizeStayMedia(existing);
+      this.save();
+      this.emitActivityUpdate('stay_draft_saved', { stayId: existing.id, ownerEmail: cleanEmail });
+      return this.hydrateStayAudio(existing);
+    }
+
+    const hostPlan = this.getHostPlan(cleanEmail);
+    const sanitized = this.sanitizeCustomAmenitiesByCategory(payload.customAmenitiesByCategory, payload.features || []);
+    const newDraft: Stay = {
+      id: existingId && existingId.startsWith('draft_') ? existingId : `draft_${now}_${crypto.randomBytes(3).toString('hex')}`,
+      title: String(payload.title || 'Untitled Draft').trim() || 'Untitled Draft',
+      location: String(payload.location || '').trim(),
+      lat: Number.isFinite(Number(payload.lat)) ? Number(payload.lat) : -1.2921,
+      lng: Number.isFinite(Number(payload.lng)) ? Number(payload.lng) : 36.8219,
+      price: Number(payload.price || 0),
+      currency: 'KES',
+      rating: 5.0,
+      reviewsCount: 0,
+      type: String(payload.type || 'Private Studio Tour'),
+      guests: Math.max(1, Number(payload.guests || 2)),
+      beds: Math.max(1, Number(payload.beds || 1)),
+      area: Math.max(1, Number(payload.area || 50)),
+      category: (payload.category as StayCategory) || hostPlan.tier || 'Silver',
+      status: 'draft',
+      publishState: 'DRAFT',
+      isApprovedByAdmin: false,
+      isDelisted: false,
+      features: sanitized.features,
+      customAmenitiesByCategory: sanitized.customAmenitiesByCategory,
+      highlights: Array.isArray(payload.highlights) ? payload.highlights : [],
+      description: cleanDescription,
+      videoUrl: String(payload.videoUrl || ''),
+      thumbnailUrl: String(payload.thumbnailUrl || payload.images?.[0] || ''),
+      images: Array.isArray(payload.images) ? payload.images : [],
+      media: payload.media || { video: null, photos: [] },
+      videoMediaId: payload.videoMediaId || null,
+      collections: Array.isArray(payload.collections) ? payload.collections : [],
+      source: 'Host Direct',
+      instantBook: payload.instantBook !== false,
+      isFeatured: false,
+      ownerEmail: cleanEmail,
+      owner: cleanEmail,
+      hostName: payload.hostName || actor.name,
+      whatsapp: String(payload.whatsapp || actor.phone || ''),
+      affiliateLink: payload.affiliateLink ? String(payload.affiliateLink).trim() : '',
+      minNights: Math.max(1, Number(payload.minNights || 1)),
+      nights: Math.max(1, Number(payload.nights || payload.minNights || 1)),
+      views: 0,
+      likesCount: 0,
+      commentsCount: 0,
+      welcomeGifts: Array.isArray(payload.welcomeGifts) ? payload.welcomeGifts : [],
+      hostMessage: payload.hostMessage ? String(payload.hostMessage) : '',
+      gradientHue: [0, 340],
+      instalmentsAccepted: Boolean(payload.instalmentsAccepted),
+      depositRequired: Boolean(payload.depositRequired),
+      depositAmount: payload.depositAmount ? Number(payload.depositAmount) : undefined,
+      depositReason: payload.depositReason,
+      depositRefundTerms: payload.depositRefundTerms,
+      blackFridayOptIn: Boolean(payload.blackFridayOptIn),
+      blackFridayDiscountPercent: payload.blackFridayDiscountPercent,
+      isAirbusWork: Boolean(payload.isAirbusWork),
+      isLocalGuideExperience: Boolean(payload.isLocalGuideExperience),
+      isWorldWide: Boolean(payload.isWorldWide),
+      country: payload.country,
+      isEscapeOffer: Boolean(payload.isEscapeOffer),
+      isPlusVVVIP: Boolean(payload.isPlusVVVIP),
+      draftStep: Math.min(4, Math.max(1, Number(payload.draftStep || 1))),
+      draftSavedAt: now,
+      updatedAt: now,
+      createdAt: now,
+    };
+    this.normalizeStayMedia(newDraft);
+    this.data.stays.unshift(newDraft);
+    this.save();
+    this.emitActivityUpdate('stay_draft_saved', { stayId: newDraft.id, ownerEmail: cleanEmail });
+    return this.hydrateStayAudio(newDraft);
+  }
+
+  public deleteStayDraft(id: string, actorEmail: string, isAdmin: boolean): boolean {
+    const idx = (this.data.stays || []).findIndex(s => s.id === id && (s.status === 'draft' || s.publishState === 'DRAFT'));
+    if (idx === -1) return false;
+    const draft = this.data.stays[idx];
+    if (!isAdmin && (draft.ownerEmail || draft.owner || '').toLowerCase() !== actorEmail.toLowerCase()) {
+      throw new Error('Unauthorized to delete this draft.');
+    }
+    this.data.stays.splice(idx, 1);
+    this.save();
+    this.emitActivityUpdate('stay_draft_deleted', { stayId: id, ownerEmail: draft.ownerEmail });
+    return true;
+  }
+
+  public submitStayDraft(
+    id: string,
+    actorEmail: string,
+    isAdmin: boolean,
+    updates?: Partial<Stay>
+  ): Stay {
+    const draft = (this.data.stays || []).find(s => s.id === id && (s.status === 'draft' || s.publishState === 'DRAFT'));
+    if (!draft) throw new Error('Draft not found.');
+    if (!isAdmin && (draft.ownerEmail || draft.owner || '').toLowerCase() !== actorEmail.toLowerCase()) {
+      throw new Error('Unauthorized to submit this draft.');
+    }
+    if (updates && typeof updates === 'object') {
+      const { id: _id, createdAt: _c, status: _st, publishState: _pub, ...safeUpdates } = updates as any;
+      Object.assign(draft, safeUpdates);
+      if (!updates.media && Array.isArray(updates.images)) {
+        draft.media = {
+          video: draft.media?.video || null,
+          photos: updates.images.map((url: string, idx: number) => ({ url, order: idx, isCover: idx === 0 })),
+        };
+      }
+      if (!updates.media && typeof updates.videoUrl === 'string' && updates.videoUrl.trim()) {
+        draft.media = {
+          photos: draft.media?.photos || [],
+          video: {
+            url: updates.videoUrl.trim(),
+            thumbnail: draft.thumbnailUrl || draft.images?.[0] || '',
+            duration: 60,
+            size: 15000000,
+          },
+        };
+      }
+    }
+    this.assertNoBlobUrls([
+      draft.videoUrl,
+      draft.thumbnailUrl,
+      ...(draft.images || []),
+      draft.media?.video?.url,
+      ...(draft.media?.photos?.map(p => p.url) || []),
+    ]);
+    draft.description = typeof draft.description === 'string' ? stripHtmlTags(draft.description).trim() : '';
+    const sanitizedAmenities = this.sanitizeCustomAmenitiesByCategory(draft.customAmenitiesByCategory, draft.features);
+    draft.customAmenitiesByCategory = sanitizedAmenities.customAmenitiesByCategory;
+    draft.features = sanitizedAmenities.features;
+    const refMediaId = draft.videoMediaId || draft.media?.video?.mediaId;
+    if (refMediaId) {
+      this.assertMediaAssetsReady([refMediaId]);
+      const asset = this.getMediaAssetById(refMediaId);
+      if (asset) {
+        draft.videoMediaId = asset.id;
+        draft.videoUrl = asset.url;
+        if (draft.media?.video) {
+          draft.media.video.url = asset.url;
+          draft.media.video.mediaId = asset.id;
+          if (!draft.media.video.thumbnail && asset.poster_url) {
+            draft.media.video.thumbnail = asset.poster_url;
+          }
+        }
+        if (!draft.thumbnailUrl && asset.poster_url) {
+          draft.thumbnailUrl = asset.poster_url;
+        }
+      }
+    }
+    this.normalizeStayMedia(draft);
+    if (!draft.hasVideo && !draft.hasPhotos) {
+      throw new Error('At least one media type is required (one video tour or at least one photo) before submitting.');
+    }
+    if (draft.media?.photos && draft.media.photos.length > 30) {
+      throw new Error('Maximum 30 photos allowed per listing.');
+    }
+
+    const now = Date.now();
+    draft.status = 'review';
+    draft.isApprovedByAdmin = false;
+    draft.moderationStatus = 'pending';
+    draft.moderationState = 'PENDING';
+    draft.publishState = 'PENDING_REVIEW';
+    draft.published_at = null;
+    draft.approved_by = null;
+    draft.admin_feedback = null;
+    draft.moderationReason = undefined;
+    draft.reviewed_at = null;
+    draft.reviewed_by = null;
+    draft.isDelisted = false;
+    draft.updatedAt = now;
+    delete draft.draftStep;
+    delete draft.draftSavedAt;
+
+    const colIds = this.extractCollectionIdsFromStay(draft);
+    draft.collections = colIds;
+    this.syncListingCollections(draft.id, colIds, false);
+    this.invalidateFeedCache('stay');
+
+    this.data.users
+      .filter(u => u.role === 'admin')
+      .forEach(admin => {
+        this.createNotification({
+          id: 'notif_rev_' + now + '_' + Math.random().toString(36).slice(2, 5),
+          userEmail: admin.email,
+          title: 'New Listing Pending Admin Review',
+          message: `"${draft.title}" (${draft.location}) submitted by ${draft.ownerEmail || draft.hostName || 'Host'} requires review.`,
+          read: false,
+          link: '/#admin',
+          type: 'system',
+          createdAt: now,
+        });
+      });
+
+    this.save();
+    this.emitActivityUpdate('stay_submitted', { stayId: draft.id, ownerEmail: draft.ownerEmail, status: draft.status });
+    return this.hydrateStayAudio(draft);
   }
 
   public getStayById(id: string, viewerUser?: User | null, _bypassVVVIP?: boolean): Stay | undefined {
@@ -5664,6 +6158,7 @@ class DatabaseStore {
       });
 
     this.save();
+    this.emitActivityUpdate('stay_submitted', { stayId: stay.id, ownerEmail: stay.ownerEmail, status: stay.status });
     return this.hydrateStayAudio(stay);
   }
 
@@ -5804,6 +6299,7 @@ class DatabaseStore {
         });
       });
     this.save();
+    this.emitActivityUpdate('stay_resubmitted', { stayId: s.id, ownerEmail: s.ownerEmail, status: s.status });
     return this.hydrateStayAudio(s);
   }
 
@@ -8219,7 +8715,7 @@ class DatabaseStore {
     billing: 'monthly' | 'annual';
     method: 'wallet' | 'mpesa';
     mpesaCode?: string;
-  }): { subscription: SubscriptionRecord; payment: PaymentRecord } {
+  }): { subscription: SubscriptionRecord; payment: PaymentRecord; plan: HostPlanStatus; walletBalance: number } {
     if (opts.method !== 'wallet') {
       throw new Error('Host subscriptions can only be paid from your Host Wallet. Deposit via Deposit (M-Pesa) first.');
     }
@@ -8305,8 +8801,21 @@ class DatabaseStore {
         includeDepositApproved: false,
       });
 
+      const updatedBalance = this.getWalletBalance(cleanOwnerId);
       this.save();
-      return { subscription, payment: payRes.payment };
+      this.emitActivityUpdate('subscription_purchased', {
+        ownerId: cleanOwnerId,
+        tier: opts.tier,
+        billing: opts.billing,
+        cost,
+        walletBalance: updatedBalance,
+      });
+      return {
+        subscription,
+        payment: payRes.payment,
+        plan: this.getHostPlan(cleanOwnerId),
+        walletBalance: updatedBalance,
+      };
     });
   }
 
@@ -9520,6 +10029,13 @@ class DatabaseStore {
         eventType: 'advert_fee_received',
         paymentId,
         approvedAmount: totalAmount,
+      });
+      this.emitActivityUpdate('advert_activated', {
+        adId: adRequest.id,
+        stayId: adRequest.stayId,
+        hostEmail: cleanEmail,
+        totalAmount,
+        walletBalance: payerWallet.balance,
       });
 
       return { ad: adRequest, walletBalance: payerWallet.balance };
@@ -11477,41 +11993,161 @@ class DatabaseStore {
     const profile = this.getRawTripDatingProfileById(req.profileId);
     if (!profile) throw new Error('Profile associated with payment does not exist');
 
-    req.status = 'approved';
-    req.reviewedBy = adminEmail;
-    req.reviewedAt = Date.now();
+    return this.runAtomicWalletTransaction(() => {
+      const now = Date.now();
+      const feeAmount = Math.floor(Number(req.amount || 50));
+      const payerEmail = (req.userEmail || 'guest@airbus.ke').toLowerCase().trim();
+      const payer = this.findUserByEmail(payerEmail);
+      const code = String(req.transactionCode || req.id).trim().toUpperCase();
+      const paymentId = `pay_td_${req.id}`;
 
-    if (this.data.walletRecords?.['treasury']) {
-      this.data.walletRecords['treasury'].balance += 50;
-      this.data.walletRecords['treasury'].lifetimeEarnings += 50;
-      this.data.walletRecords['treasury'].updatedAt = Date.now();
-    }
+      req.status = 'approved';
+      req.reviewedBy = adminEmail;
+      req.reviewedAt = now;
 
-    const now = Date.now();
-    const unlockDuration = 10 * 60 * 1000;
-    const unlock: TripDatingContactUnlock = {
-      id: 'unlock_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
-      profileId: profile.id,
-      profileName: profile.fullName,
-      unlockedPhone: profile.phoneNumber || '+254 712 345 678',
-      userEmail: req.userEmail,
-      clientSessionId: req.clientSessionId,
-      unlockedAt: now,
-      expiresAt: now + unlockDuration,
-    };
+      // Credit AirBus Admin Wallet (admin@airbus.ke) directly with exact Trip Dating fee revenue
+      const adminWallet = this.ensureWallet(MPESA_CONFIG.ADMIN_WALLET_ID);
+      adminWallet.balance = Math.floor(adminWallet.balance) + feeAmount;
+      adminWallet.lifetimeEarnings = (adminWallet.lifetimeEarnings || 0) + feeAmount;
+      adminWallet.updatedAt = now;
+      this.data.wallets[MPESA_CONFIG.ADMIN_WALLET_ID] = adminWallet.balance;
 
-    this.data.tripDatingContactUnlocks.unshift(unlock);
+      const adminTx: WalletTransaction = {
+        id: `wtx_td_${req.id}`,
+        walletId: MPESA_CONFIG.ADMIN_WALLET_ID,
+        wallet_id: MPESA_CONFIG.ADMIN_WALLET_ID,
+        direction: 'credit',
+        amount: feeAmount,
+        amountSc: feeAmount,
+        amount_sc: feeAmount,
+        type: 'trip_dating_income',
+        reference: req.id,
+        relatedPaymentId: paymentId,
+        related_payment_id: paymentId,
+        note: `Trip Dating fee (${code}) for "${profile.fullName}" from ${payerEmail}`,
+        createdAt: now,
+        created_at: now,
+      };
 
-    this.createAuditLog({
-      id: 'aud_unlock_' + Date.now(),
-      action: 'trip_dating_payment_approved',
-      actorEmail: adminEmail,
-      details: `Approved KES 50 payment (${req.transactionCode}). Granted 10-minute contact unlock for ${profile.fullName} to ${req.userEmail}.`,
-      createdAt: Date.now(),
+      const paymentRecord: PaymentRecord = {
+        id: paymentId,
+        userId: payerEmail,
+        user_id: payerEmail,
+        userRole: payer?.role || 'guest',
+        userName: payer?.username || payer?.name || payerEmail,
+        hostEmail: payerEmail,
+        type: 'trip_dating',
+        kind: 'trip_dating',
+        method: 'mpesa_manual',
+        amountSc: feeAmount,
+        amount_sc: feeAmount,
+        amountKes: feeAmount,
+        amount_kes: feeAmount,
+        amount: feeAmount,
+        approvedAmount: feeAmount,
+        walletPurpose: 'TRIP_DATING',
+        approvedBy: adminEmail,
+        approvedAt: now,
+        status: 'approved',
+        canonicalStatus: PaymentStatus.APPROVED,
+        referenceId: profile.id,
+        reference_id: profile.id,
+        reference: code,
+        mpesaCode: code,
+        createdAt: req.createdAt || now,
+        created_at: req.createdAt || now,
+        updatedAt: now,
+        updated_at: now,
+      };
+
+      if (!this.data.paymentRecords) this.data.paymentRecords = [];
+      if (!this.data.paymentRecords.some(p => p.id === paymentId)) {
+        this.data.paymentRecords.unshift(paymentRecord);
+      }
+      if (!this.data.payments) this.data.payments = [];
+      if (!this.data.payments.some(p => p.id === paymentId)) {
+        this.data.payments.unshift(paymentRecord);
+      }
+      if (!this.data.walletTransactions) this.data.walletTransactions = [];
+      if (!this.data.walletTransactions.some(t => t.id === adminTx.id)) {
+        this.data.walletTransactions.unshift(adminTx);
+      }
+
+      const fiscalYear = getEATParts(now).year;
+      if (!this.data.ledgerEntries) this.data.ledgerEntries = [];
+      this.data.ledgerEntries.unshift({
+        id: `ledg_td_${req.id}`,
+        fromWallet: payerEmail,
+        toWallet: MPESA_CONFIG.ADMIN_WALLET_ID,
+        amount: feeAmount,
+        type: 'trip_dating',
+        referenceId: profile.id,
+        paymentCode: code,
+        purpose: 'TRIP_DATING',
+        fiscalYear,
+        depositorName: payer?.name || payer?.username || payerEmail,
+        depositorRole: payer?.role || 'guest',
+        approvingAdmin: adminEmail,
+        description: `Trip Dating fee · Contact unlock for ${profile.fullName} (${code})`,
+        createdAt: now,
+      });
+
+      this.recordAdminWalletEntry({
+        id: `awe_${paymentId}`,
+        sourceKind: 'SERVICE_REVENUE',
+        depositorName: payer?.name || payer?.username || payerEmail,
+        depositorId: payerEmail,
+        depositorRole: payer?.role || 'guest',
+        timestampUtc: now,
+        fiscalYear,
+        paymentCode: code,
+        amount: feeAmount,
+        purpose: 'TRIP_DATING',
+        subPurpose: 'Trip Dating fee',
+        approvingAdmin: adminEmail,
+        description: `Trip Dating fee · Unlock "${profile.fullName}" by ${payerEmail} (${code})`,
+        relatedPaymentId: paymentId,
+      });
+
+      const unlockDuration = 10 * 60 * 1000;
+      const unlock: TripDatingContactUnlock = {
+        id: 'unlock_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+        profileId: profile.id,
+        profileName: profile.fullName,
+        unlockedPhone: profile.phoneNumber || '+254 712 345 678',
+        userEmail: req.userEmail,
+        clientSessionId: req.clientSessionId,
+        unlockedAt: now,
+        expiresAt: now + unlockDuration,
+      };
+
+      this.data.tripDatingContactUnlocks.unshift(unlock);
+
+      this.createAuditLog({
+        id: 'aud_unlock_' + now,
+        action: 'trip_dating_payment_approved',
+        actorEmail: adminEmail,
+        details: `Approved KES ${feeAmount} Trip Dating fee (${code}). Credited Admin Wallet KES ${feeAmount} and granted 10-minute contact unlock for ${profile.fullName} to ${req.userEmail}.`,
+        createdAt: now,
+      });
+
+      this.save();
+      this.emitWalletUpdate(MPESA_CONFIG.ADMIN_WALLET_ID, {
+        eventType: 'trip_dating_fee_received',
+        paymentId,
+        approvedAmount: feeAmount,
+        mpesaCode: code,
+      });
+      this.emitPaymentUpdate('payment_approved', paymentRecord, {
+        adminWalletBalance: adminWallet.balance,
+      });
+      this.emitActivityUpdate('trip_dating_approved', {
+        requestId: req.id,
+        profileId: profile.id,
+        amount: feeAmount,
+      });
+      return { request: req, unlock };
     });
-
-    this.save();
-    return { request: req, unlock };
   }
 
   public rejectTripDatingPayment(requestId: string, adminEmail: string, reason?: string) {
@@ -11779,6 +12415,7 @@ class DatabaseStore {
     const modStatus = String(s.moderationStatus || '').toLowerCase().trim();
     const status = String(s.status || '').toLowerCase().trim();
     const pubState = String(s.publishState || '').toUpperCase().trim();
+    if (status === 'draft' || pubState === 'DRAFT') return false;
     if (modState === 'APPROVED' || modState === 'DECLINED') return false;
     return (
       modState === 'PENDING' ||
@@ -12231,6 +12868,14 @@ class DatabaseStore {
     if (action === 'approve' || action === 'unsuspend' || action === 'relist') {
       this.emitFeedApproved('stay', hydrated);
     }
+    this.emitActivityUpdate(action === 'approve' ? 'stay_approved' : 'stay_moderated', {
+      stayId: hydrated.id,
+      action,
+      status: hydrated.status,
+      moderationState: hydrated.moderationState,
+      ownerEmail: hydrated.ownerEmail,
+      isApprovedByAdmin: hydrated.isApprovedByAdmin,
+    });
     return hydrated;
   }
 
@@ -14891,11 +15536,17 @@ class DatabaseStore {
     }
 
     let lifetimeInflow = 0;
+    let lifetimeServiceRevenue = 0;
+    let lifetimeDeposits = 0;
     let lifetimeSpecialRefunds = 0;
     for (const e of entries) {
       if (e.sourceKind === 'SPECIAL_REFUND' || e.amount < 0) {
         lifetimeSpecialRefunds += Math.abs(e.amount);
+      } else if (e.sourceKind === 'APPROVED_DEPOSIT') {
+        lifetimeDeposits += e.amount;
+        lifetimeInflow += e.amount;
       } else {
+        lifetimeServiceRevenue += e.amount;
         lifetimeInflow += e.amount;
       }
     }
@@ -14906,16 +15557,22 @@ class DatabaseStore {
       .sort((a, b) => b.fiscalYear - a.fiscalYear)[0];
     const carryForwardBalance = priorArchive ? priorArchive.closingBalance : 0;
     const reconciliation = this.getWalletReconciliation();
+    const ytdRevenueNet = ytdServiceRevenue - ytdSpecialRefunds;
+    const lifetimeServiceRevenueNet = Math.max(0, lifetimeServiceRevenue - lifetimeSpecialRefunds);
 
     return {
       currentEatYear,
       selectedFiscalYear: activeYear,
       adminWalletBalance: adminCashBalance,
+      revenueBalance: lifetimeServiceRevenueNet,
+      serviceRevenueBalance: lifetimeServiceRevenueNet,
+      depositsExcludedFromRevenue: lifetimeDeposits,
       carryForwardBalance,
       yearToDate: {
         fiscalYear: activeYear,
         approvedDeposits: ytdDeposits,
         serviceRevenue: ytdServiceRevenue,
+        revenueNet: ytdRevenueNet,
         totalCredits: ytdDeposits + ytdServiceRevenue,
         specialRefunds: ytdSpecialRefunds,
         netReported: ytdDeposits + ytdServiceRevenue - ytdSpecialRefunds,
@@ -14923,6 +15580,9 @@ class DatabaseStore {
       },
       lifetime: {
         totalCredits: lifetimeInflow,
+        serviceRevenue: lifetimeServiceRevenue,
+        serviceRevenueNet: lifetimeServiceRevenueNet,
+        approvedDeposits: lifetimeDeposits,
         totalSpecialRefunds: lifetimeSpecialRefunds,
         reconciledNet: lifetimeInflow - lifetimeSpecialRefunds,
         transactionCount: entries.length,
@@ -15009,12 +15669,33 @@ class DatabaseStore {
       OTHER: { amount: 0, count: 0 },
     };
 
+    const revenueBreakdown: Record<AdminWalletPurpose, { amount: number; count: number }> = {
+      SUBSCRIPTION: { amount: 0, count: 0 },
+      ADVERTISING: { amount: 0, count: 0 },
+      TRIP_DATING: { amount: 0, count: 0 },
+      AIRBUS_PLUS: { amount: 0, count: 0 },
+      OTHER: { amount: 0, count: 0 },
+    };
+
     let grandTotal = 0;
+    let revenueTotal = 0;
+    let depositsTotal = 0;
+    let depositsCount = 0;
+
     for (const e of entries) {
       const p: AdminWalletPurpose = totals[e.purpose] ? e.purpose : 'OTHER';
       totals[p].amount += e.amount;
       totals[p].count += 1;
       grandTotal += e.amount;
+
+      if (e.sourceKind === 'APPROVED_DEPOSIT') {
+        depositsTotal += e.amount;
+        depositsCount += 1;
+      } else {
+        revenueBreakdown[p].amount += e.amount;
+        revenueBreakdown[p].count += 1;
+        revenueTotal += e.amount;
+      }
     }
 
     return {
@@ -15022,6 +15703,10 @@ class DatabaseStore {
       fiscalYear: opts.fiscalYear || null,
       grandTotal,
       breakdown: totals,
+      revenueTotal,
+      revenueBreakdown,
+      depositsTotal,
+      depositsCount,
     };
   }
 

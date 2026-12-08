@@ -359,7 +359,7 @@ export const AdvertModal: React.FC<AdvertModalProps> = ({
                 : !hasSufficientFunds
                 ? 'Insufficient Balance — Advert Not Placed'
                 : activeSlotsCount >= maxSlots
-                ? 'All 10 Slots Occupied'
+                ? `All ${maxSlots} Slots Occupied`
                 : `Pay KES ${totalAmount.toLocaleString()} from Wallet & Activate Advert`}
             </button>
           </form>

@@ -27,10 +27,7 @@ import {
   AdminSubTab,
 } from './config/adminRoute';
 
-// Dynamic lazy import: AdminDashboard bundle is only loaded for verified admin sessions
-const AdminDashboard = React.lazy(() =>
-  import('./components/AdminDashboard').then(m => ({ default: m.AdminDashboard }))
-);
+import { AdminDashboard } from './components/AdminDashboard';
 import { StayDetailModal } from './components/StayDetailModal';
 import { NegotiateModal } from './components/NegotiateModal';
 import { ChatModal } from './components/ChatModal';
@@ -53,6 +50,7 @@ import {
 } from './utils/notifications';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 20 * 60 * 1000;
+const ADMIN_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
 const IDLE_WARNING_BEFORE_MS = 60 * 1000;
 
 class AdminErrorBoundary extends React.Component<
@@ -315,9 +313,10 @@ export default function App() {
           if (meRes.hostPlan) {
             setHostPlan(meRes.hostPlan);
           }
-          if (meRes.session?.idleTimeoutMs) {
-            setIdleTimeoutMs(meRes.session.idleTimeoutMs);
-          }
+          const resolvedIdleMs =
+            meRes.session?.idleTimeoutMs ||
+            (meRes.user.role === 'admin' ? ADMIN_IDLE_TIMEOUT_MS : DEFAULT_IDLE_TIMEOUT_MS);
+          setIdleTimeoutMs(resolvedIdleMs);
           lastActivityAtRef.current = Date.now();
           lastPingSentAtRef.current = Date.now();
           await loadUserData(meRes.user);
@@ -406,6 +405,20 @@ export default function App() {
       es.addEventListener('trip_dating_counts', (e: MessageEvent) => {
         try {
           window.dispatchEvent(new CustomEvent('airbus:trip-dating-counts', { detail: JSON.parse(e.data) }));
+        } catch {}
+      });
+      es.addEventListener('activity_update', (e: MessageEvent) => {
+        try {
+          const evt = JSON.parse(e.data || '{}');
+          if (
+            evt.kind === 'stay_approved' ||
+            evt.kind === 'stay_moderated' ||
+            evt.kind === 'advert_activated' ||
+            evt.kind === 'subscription_purchased'
+          ) {
+            api.getStays({ limit: 20, sort: 'new' }).then(r => setStays(r.stays || [])).catch(() => {});
+          }
+          window.dispatchEvent(new CustomEvent('airbus:activity-update', { detail: evt }));
         } catch {}
       });
       es.addEventListener('open', () => {
@@ -558,7 +571,8 @@ export default function App() {
         ? 'owner'
         : 'guest';
       if (expiredSlot === activeSlot) {
-        handleLogout(message || 'Session expired after 20 minutes of inactivity.');
+        const mins = Math.max(1, Math.round(idleTimeoutMs / 60000));
+        handleLogout(message || `Session expired after ${mins} minutes of inactivity.`);
       }
     });
 
@@ -592,7 +606,8 @@ export default function App() {
 
       if (remainingMs <= 0) {
         window.clearInterval(idleInterval);
-        handleLogout('Logged out due to 20 minutes of inactivity. Your wallet & subscription data remain safely saved.');
+        const mins = Math.max(1, Math.round(idleTimeoutMs / 60000));
+        handleLogout(`Logged out due to ${mins} minutes of inactivity. Your wallet & subscription data remain safely saved.`);
         return;
       }
 
@@ -688,10 +703,36 @@ export default function App() {
     const handleSessionExpiredEvent = (event: MessageEvent) => {
       try {
         const payload = JSON.parse(event.data || '{}');
-        handleLogout(payload.error || 'Session expired after 20 minutes of inactivity.');
+        const mins = Math.max(1, Math.round(idleTimeoutMs / 60000));
+        handleLogout(payload.error || `Session expired after ${mins} minutes of inactivity.`);
       } catch {
         handleLogout('Session expired due to inactivity.');
       }
+    };
+
+    const handleActivityUpdateEvent = (event: MessageEvent) => {
+      try {
+        const evt = JSON.parse(event.data || '{}');
+        setWalletRefreshTick(t => t + 1);
+        if (api.getToken(slot)) {
+          if (user.role === 'owner') {
+            api.getMyStays(slot).then(r => setOwnerStays(r?.stays || [])).catch(() => {});
+            api.getHostPlan(slot).then(p => {
+              if (p?.plan) setHostPlan(p.plan);
+              if (typeof p?.wallet === 'number') setWalletBalance(p.wallet);
+            }).catch(() => {});
+          }
+          if (user.role === 'admin') {
+            api.getAdminOverview('admin').then(ov => setAdminOverview(ov)).catch(() => {});
+          }
+          api.getStays({ limit: 20, sort: 'new' }).then(r => setStays(r.stays || [])).catch(() => {});
+          api.getNotifications(slot).then(n => {
+            setNotifications(n.notifications);
+            setUnreadNotifsCount(n.unreadCount);
+          }).catch(() => {});
+        }
+        window.dispatchEvent(new CustomEvent('airbus:activity-update', { detail: evt }));
+      } catch {}
     };
 
     const handleStreamError = () => {
@@ -704,16 +745,18 @@ export default function App() {
 
     es.addEventListener('wallet_update', handleWalletEvent as EventListener);
     es.addEventListener('payment_update', handlePaymentUpdateEvent as EventListener);
+    es.addEventListener('activity_update', handleActivityUpdateEvent as EventListener);
     es.addEventListener('session_expired', handleSessionExpiredEvent as EventListener);
     es.onerror = handleStreamError;
     return () => {
       es.removeEventListener('wallet_update', handleWalletEvent as EventListener);
       es.removeEventListener('payment_update', handlePaymentUpdateEvent as EventListener);
+      es.removeEventListener('activity_update', handleActivityUpdateEvent as EventListener);
       es.removeEventListener('session_expired', handleSessionExpiredEvent as EventListener);
       es.onerror = null;
       es.close();
     };
-  }, [user, isOnAdminRoute, handleLogout]);
+  }, [user, isOnAdminRoute, idleTimeoutMs, handleLogout]);
 
   // Capture ?ref=CODE from URL and track referral click
   useEffect(() => {
@@ -978,6 +1021,7 @@ export default function App() {
     }
     lastActivityAtRef.current = Date.now();
     lastPingSentAtRef.current = Date.now();
+    setIdleTimeoutMs(loggedInUser.role === 'admin' ? ADMIN_IDLE_TIMEOUT_MS : DEFAULT_IDLE_TIMEOUT_MS);
     setIdleWarningOpen(false);
     setUser(loggedInUser);
     showToast(`Welcome back, ${loggedInUser.name}!`);
@@ -1163,10 +1207,18 @@ export default function App() {
     const res = await api.payPlanFromWallet(tier, period);
     setHostPlan(res.plan);
     setWalletBalance(res.walletBalance);
-    // Refresh public stays & ownerStays so reactivated listings return live immediately
+    setWalletRefreshTick(t => t + 1);
+    // Refresh public stays, ownerStays, & wallet immediately so deducted balance & reactivated listings reflect cleanly
     api.getStays().then(r => setStays(r.stays)).catch(() => {});
     if (user?.email) {
-      api.getStays({ ownerEmail: user.email }).then(r => setOwnerStays(r.stays || [])).catch(() => {});
+      api.getMyStays('owner').then(r => setOwnerStays(r?.stays || [])).catch(() => {
+        api.getStays({ ownerEmail: user.email }).then(r => setOwnerStays(r.stays || [])).catch(() => {});
+      });
+      api.getWallet('owner').then(w => {
+        if (typeof w?.wallet?.balance === 'number') {
+          setWalletBalance(w.wallet.balance);
+        }
+      }).catch(() => {});
     }
     if (res.plan.scheduledTier) {
       showToast(`${tier} Plan scheduled to activate when current period completes!`);
@@ -1193,7 +1245,7 @@ export default function App() {
           </div>
 
           <p className="text-xs text-stone-600 dark:text-stone-300 leading-relaxed">
-            You have been inactive for nearly 20 minutes. For your account security, your session will automatically log out in{' '}
+            You have been inactive for nearly {Math.max(1, Math.round(idleTimeoutMs / 60000))} minutes. For your account security, your session will automatically log out in{' '}
             <strong className="font-mono text-sm text-[#e4002b]">{idleSecondsLeft}s</strong>. Dismiss this notice or keep using the app to stay logged in.
           </p>
 
@@ -1311,16 +1363,6 @@ export default function App() {
             setCurrentTab('home');
           }}
         >
-        <React.Suspense
-          fallback={
-            <div className="min-h-screen w-full bg-[#0d0f14] flex flex-col items-center justify-center text-white">
-              <div className="flex items-center gap-3">
-                <div className="w-6 h-6 border-2 border-[#e4002b] border-t-transparent rounded-full animate-spin" />
-                <span className="text-sm font-bold tracking-wide">Loading AirBus Administrative Console...</span>
-              </div>
-            </div>
-          }
-        >
           <AdminDashboard
             adminUser={user}
             initialTab={adminInitialTab}
@@ -1391,7 +1433,6 @@ export default function App() {
             onLogout={() => handleLogout()}
             onUpdateAdminUser={updated => setUser(updated)}
           />
-        </React.Suspense>
         </AdminErrorBoundary>
         {renderIdleWarningModal()}
       </div>

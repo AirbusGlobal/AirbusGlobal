@@ -15328,6 +15328,15 @@
           "aud_1"
         ]
       }
+    },
+    {
+      "id": "v9_trip_dating_admin_wallet_revenue_sync",
+      "appliedAt": 1796743679573,
+      "snapshot": {
+        "prevAdminBalV9": 2800,
+        "prevTreasuryBalV9": 0,
+        "syncedRequestIds": []
+      }
     }
   ],
   "plusServiceRequests": [],

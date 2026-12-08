@@ -408,6 +408,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [awBreakdown, setAwBreakdown] = useState<{
     grandTotal: number;
     breakdown: Record<AdminWalletPurpose, { amount: number; count: number }>;
+    revenueTotal?: number;
+    revenueBreakdown?: Record<AdminWalletPurpose, { amount: number; count: number }>;
+    depositsTotal?: number;
+    depositsCount?: number;
   } | null>(null);
   const [awLedger, setAwLedger] = useState<{
     entries: AdminWalletEntry[];
@@ -714,7 +718,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setAwSummary(sumRes);
       setAwTotals(Array.isArray(totRes?.periods) ? totRes.periods : []);
       if (brkRes) {
-        setAwBreakdown({ grandTotal: brkRes.grandTotal || 0, breakdown: brkRes.breakdown });
+        setAwBreakdown({
+          grandTotal: brkRes.grandTotal || 0,
+          breakdown: brkRes.breakdown,
+          revenueTotal: brkRes.revenueTotal,
+          revenueBreakdown: brkRes.revenueBreakdown,
+          depositsTotal: brkRes.depositsTotal,
+          depositsCount: brkRes.depositsCount,
+        });
       }
       if (ledRes) {
         setAwLedger({
@@ -1080,7 +1091,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }).catch(() => {});
     };
     window.addEventListener('airbus:payment-update', onPaymentUpdate as EventListener);
-    return () => window.removeEventListener('airbus:payment-update', onPaymentUpdate as EventListener);
+    const onActivityUpdate = () => {
+      loadAdminData();
+    };
+    window.addEventListener('airbus:activity-update', onActivityUpdate as EventListener);
+    return () => {
+      window.removeEventListener('airbus:payment-update', onPaymentUpdate as EventListener);
+      window.removeEventListener('airbus:activity-update', onActivityUpdate as EventListener);
+    };
   }, [adminUser?.role, tab, payments]);
 
   const handleApprovePaymentRecord = async (payment: PaymentRecord) => {
@@ -1211,9 +1229,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             }`}
           >
             <Wallet className="w-3.5 h-3.5" />
-            <span>My Admin Wallet</span>
+            <span>Admin Wallet Revenue</span>
             <span className="font-mono">
-              (KES {(awSummary?.adminWalletBalance ?? reconciliation?.adminBalance ?? treasuryWallet?.balance ?? 0).toLocaleString()})
+              (KES {(awSummary?.revenueBalance ?? awSummary?.adminWalletBalance ?? reconciliation?.adminBalance ?? treasuryWallet?.balance ?? 0).toLocaleString()})
             </span>
           </button>
 
@@ -4050,9 +4068,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   Account: admin@airbus.ke
                 </span>
               </div>
-              <h3 className="text-xl font-extrabold font-heading">Admin Wallet &amp; Fiscal Ledger</h3>
+              <h3 className="text-xl font-extrabold font-heading">Admin Wallet Revenue &amp; Fiscal Ledger</h3>
               <p className="text-xs text-stone-300 mt-0.5">
-                Single atomic source of truth for all approved deposits, subscriptions, adverts, AirBus Plus, and Trip Dating unlocks.
+                Accurate platform revenue from Host Subscriptions, Adverts, Trip Dating Unlocks, Boosts &amp; AirBus Plus (User Wallet Deposits are tracked separately and excluded from AirBus revenue).
               </p>
             </div>
 
@@ -4104,39 +4122,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {/* Core Summary KPIs */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-            <div className="p-4 rounded-3xl bg-white dark:bg-[#15171e] border border-stone-200 dark:border-stone-800 shadow-sm">
-              <span className="text-[10px] font-bold text-stone-400 uppercase">Admin Wallet Cash Balance</span>
+            <div className="p-4 rounded-3xl bg-white dark:bg-[#15171e] border border-emerald-300 dark:border-emerald-800/60 shadow-sm">
+              <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 uppercase">Admin Wallet Total Revenue</span>
               <div className="text-2xl font-black text-stone-900 dark:text-white mt-1">
-                KES {(awSummary?.adminWalletBalance ?? reconciliation?.adminBalance ?? treasuryWallet?.balance ?? 0).toLocaleString()}
+                KES {(awSummary?.revenueBalance ?? awSummary?.adminWalletBalance ?? reconciliation?.adminBalance ?? treasuryWallet?.balance ?? 0).toLocaleString()}
               </div>
               <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold mt-1 block">
                 {awSummary?.reconciliation?.mismatches === 0 || (reconciliation?.mismatches ?? 0) === 0
-                  ? '0 reconciliation drift'
+                  ? 'Subs + Ads + Trip Dating · 0 drift'
                   : `${awSummary?.reconciliation?.mismatches ?? reconciliation?.mismatches} drift warning`}
               </span>
             </div>
 
             <div className="p-4 rounded-3xl bg-white dark:bg-[#15171e] border border-stone-200 dark:border-stone-800 shadow-sm">
               <span className="text-[10px] font-bold text-stone-400 uppercase">
-                YTD Approved Deposits ({awSummary?.selectedFiscalYear ?? new Date().getUTCFullYear()} EAT)
+                User Deposits (Non-Revenue · {awSummary?.selectedFiscalYear ?? new Date().getUTCFullYear()} EAT)
               </span>
-              <div className="text-2xl font-black text-emerald-600 dark:text-emerald-400 mt-1">
+              <div className="text-2xl font-black text-stone-600 dark:text-stone-300 mt-1">
                 KES {(awSummary?.yearToDate?.approvedDeposits ?? 0).toLocaleString()}
               </div>
               <span className="text-[10px] text-stone-400 mt-1 block">
-                Approved user wallet top-ups
+                Credited to user wallets (not AirBus revenue)
               </span>
             </div>
 
             <div className="p-4 rounded-3xl bg-white dark:bg-[#15171e] border border-stone-200 dark:border-stone-800 shadow-sm">
               <span className="text-[10px] font-bold text-stone-400 uppercase">
-                YTD Service Revenue (EAT)
+                YTD Platform Revenue (EAT)
               </span>
               <div className="text-2xl font-black text-purple-600 dark:text-purple-400 mt-1">
                 KES {(awSummary?.yearToDate?.serviceRevenue ?? incomeReport?.totalRevenue ?? 0).toLocaleString()}
               </div>
               <span className="text-[10px] text-stone-400 mt-1 block">
-                Subs, Ads, Plus &amp; Dating Unlocks
+                Subs, Ads, Plus &amp; Trip Dating fees
               </span>
             </div>
 
@@ -4492,12 +4510,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
           </div>
 
-          {/* Breakdown by Purpose */}
+          {/* Revenue Breakdown by Purpose (Excludes User Wallet Deposits) */}
           <div className="p-5 bg-white dark:bg-[#15171e] rounded-3xl border border-stone-200 dark:border-stone-800 shadow-sm space-y-3">
-            <h4 className="text-sm font-extrabold text-stone-900 dark:text-white uppercase tracking-wider flex items-center justify-between">
-              <span>Period Breakdown by Purpose (EAT)</span>
+            <h4 className="text-sm font-extrabold text-stone-900 dark:text-white uppercase tracking-wider flex items-center justify-between flex-wrap gap-2">
+              <span>AirBus Revenue Breakdown by Source (EAT · Deposits Excluded)</span>
               <span className="text-xs font-mono font-bold text-purple-600 dark:text-purple-400">
-                Period Total: KES {(awBreakdown?.grandTotal ?? 0).toLocaleString()}
+                Revenue Total: KES {(awBreakdown?.revenueTotal ?? awSummary?.revenueBalance ?? 0).toLocaleString()}
               </span>
             </h4>
 
@@ -4505,13 +4523,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {(
                 [
                   { key: 'SUBSCRIPTION', label: 'Host Subscriptions', color: 'text-amber-600 dark:text-amber-400' },
-                  { key: 'ADVERTISING', label: 'Advertising & Boosts', color: 'text-purple-600 dark:text-purple-400' },
-                  { key: 'TRIP_DATING', label: 'Trip Dating Unlocks', color: 'text-[#ff2e93]' },
+                  { key: 'ADVERTISING', label: 'Adverts & Boosts', color: 'text-purple-600 dark:text-purple-400' },
+                  { key: 'TRIP_DATING', label: 'Trip Dating Fees', color: 'text-[#ff2e93]' },
                   { key: 'AIRBUS_PLUS', label: 'AirBus Plus VVVIP', color: 'text-yellow-600 dark:text-yellow-400' },
-                  { key: 'OTHER', label: 'Wallet Top-Ups & Other', color: 'text-emerald-600 dark:text-emerald-400' },
+                  { key: 'OTHER', label: 'Other Service Fees', color: 'text-cyan-600 dark:text-cyan-400' },
                 ] as const
               ).map(p => {
-                const stat = awBreakdown?.breakdown?.[p.key] || { amount: 0, count: 0 };
+                const stat =
+                  awBreakdown?.revenueBreakdown?.[p.key] ||
+                  awBreakdown?.breakdown?.[p.key] || { amount: 0, count: 0 };
                 return (
                   <div
                     key={p.key}
@@ -4521,7 +4541,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <div className={`text-xl font-black ${p.color}`}>
                       KES {stat.amount.toLocaleString()}
                     </div>
-                    <p className="text-[10px] text-stone-500">{stat.count} ledger entries</p>
+                    <p className="text-[10px] text-stone-500">{stat.count} revenue entries</p>
                   </div>
                 );
               })}
@@ -4846,24 +4866,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {s.isFeatured ? 'Unfeature' : 'Feature'}
                   </button>
 
-                  {s.status === 'review' || s.moderationStatus === 'pending' ? (
+                  {!((s.status === 'live' || s.status === 'PUBLISHED') && s.isApprovedByAdmin !== false && s.moderationState === 'APPROVED' && !s.isDelisted) && (
                     <button
                       onClick={async () => {
                         await api.adminModerateStay(s.id, { action: 'approve' });
-                        showToast?.(`Listing "${s.title}" approved and live!`);
+                        showToast?.(`Listing "${s.title}" approved and live on public feed!`);
+                        await onPaymentModerated?.();
                         loadAdminData();
+                        window.dispatchEvent(new CustomEvent('airbus:activity-update'));
                       }}
                       className="px-3 py-1 bg-emerald-600 text-white rounded-full text-[11px] font-bold hover:bg-emerald-500 cursor-pointer shadow-xs"
                     >
                       Approve Live
                     </button>
-                  ) : null}
+                  )}
 
                   <button
                     onClick={() => setListingRejectModalStay(s)}
                     className="px-2.5 py-1 bg-stone-100 dark:bg-stone-800 hover:bg-amber-100 text-amber-700 dark:text-amber-300 rounded-full text-[11px] font-bold cursor-pointer"
                   >
-                    Reject
+                    Return for Amendment
                   </button>
 
                   <button
@@ -4874,7 +4896,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         reason: isSuspended ? undefined : 'Administrative safety suspension',
                       });
                       showToast?.(isSuspended ? 'Stay restored to live.' : 'Stay suspended.');
+                      await onPaymentModerated?.();
                       loadAdminData();
+                      window.dispatchEvent(new CustomEvent('airbus:activity-update'));
                     }}
                     className={`px-2.5 py-1 rounded-full text-[11px] font-bold cursor-pointer ${
                       s.moderationStatus === 'suspended'
@@ -6987,14 +7011,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* MODAL: LISTING REJECTION WITH REASON */}
+      {/* MODAL: RETURN LISTING FOR AMENDMENT WITH FEEDBACK */}
       {listingRejectModalStay && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
           <div className="w-full max-w-md bg-white dark:bg-[#15171e] rounded-3xl p-6 border border-stone-200 dark:border-stone-800 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <h4 className="text-base font-bold text-stone-900 dark:text-white flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 text-amber-500" />
-                <span>Reject Listing</span>
+                <span>Return Listing for Amendment</span>
               </h4>
               <button
                 onClick={() => setListingRejectModalStay(null)}
@@ -7005,12 +7029,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             <p className="text-xs text-stone-500 leading-relaxed">
-              Rejecting <strong className="text-stone-800 dark:text-stone-200">{listingRejectModalStay.title}</strong> will return it to draft status and notify host <strong className="text-stone-800 dark:text-stone-200">{listingRejectModalStay.ownerEmail}</strong> with the specified reason.
+              Returning <strong className="text-stone-800 dark:text-stone-200">{listingRejectModalStay.title}</strong> for amendment removes it from the public feed and notifies host <strong className="text-stone-800 dark:text-stone-200">{listingRejectModalStay.ownerEmail}</strong> to edit &amp; resubmit.
             </p>
 
             <div>
               <label className="text-xs font-bold text-stone-700 dark:text-stone-300 block mb-1">
-                Common Preset Reasons
+                Common Amendment Reasons
               </label>
               <div className="flex flex-wrap gap-1.5 mb-2.5">
                 {[
@@ -7035,13 +7059,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <label className="text-xs font-bold text-stone-700 dark:text-stone-300 block mb-1">
-                Reason for Rejection
+                Amendment Instructions for Host
               </label>
               <textarea
                 rows={3}
                 value={listingRejectReason}
                 onChange={e => setListingRejectReason(e.target.value)}
-                placeholder="Explain what the host needs to fix before resubmitting..."
+                placeholder="Explain what the host needs to amend before resubmitting..."
                 className="w-full px-3 py-2 bg-stone-50 dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs outline-none focus:ring-1 focus:ring-amber-500 text-stone-900 dark:text-white"
               />
             </div>
@@ -7062,18 +7086,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       action: 'reject',
                       reason: listingRejectReason.trim(),
                     });
-                    showToast?.(`Listing "${listingRejectModalStay.title}" rejected.`);
+                    showToast?.(`Listing "${listingRejectModalStay.title}" returned to host for amendment.`);
                     setListingRejectModalStay(null);
+                    setListingRejectReason('');
+                    await onPaymentModerated?.();
                     loadAdminData();
+                    window.dispatchEvent(new CustomEvent('airbus:activity-update'));
                   } catch (err: any) {
-                    showToast?.(err.message || 'Failed to reject listing');
+                    showToast?.(err.message || 'Failed to return listing');
                   } finally {
                     setListingActionLoading(false);
                   }
                 }}
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold transition shadow-sm disabled:opacity-50 cursor-pointer"
               >
-                {listingActionLoading ? 'Rejecting...' : 'Confirm Rejection'}
+                {listingActionLoading ? 'Returning...' : 'Return for Amendment'}
               </button>
             </div>
           </div>
