@@ -42,11 +42,15 @@ import {
   AlertCircle,
   ExternalLink,
   Clock,
+  Loader2,
+  RotateCcw,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, getViewSessionId } from '../api';
 import { VerifiedBadge } from './VerifiedBadge';
 import { SHORTS_Z_INDEX, SHORTS_ZONES, SHORTS_TOUCH_TARGET } from '../config/shortsLayoutConfig';
 import { SharedVideoPlayer } from './shared/SharedVideoPlayer';
+import { formatCount } from '../utils/formatCount';
+import { useCardTranslation } from '../context/TranslationContext';
 
 interface ShortsViewProps {
   stays: Stay[];
@@ -346,6 +350,44 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
   const hasShortFooterAds = activeShortAds.length > 0;
 
+  // Global Card Translation for the active Short + linked stay + footer ads (keeps creator & host names intact)
+  const shortTranslatableTexts = useMemo(() => {
+    return [
+      currentStay?.title,
+      currentStay?.location,
+      currentItem?.caption,
+      ...(currentItem?.hashtags || []),
+      ...activeShortAds.flatMap(a => [a.title, a.tag]),
+      'For You',
+      'Following',
+      'Follow',
+      'Save',
+      'Saved',
+      'Share',
+      'Book now',
+      'Availability',
+      'Chat host',
+      'Negotiate',
+      'Book direct on WhatsApp',
+      'Listing unavailable',
+      'Sponsored',
+      'Visit',
+      'Call',
+      'more',
+      'less',
+    ];
+  }, [currentItem?.key, currentStay?.title, currentStay?.location, activeShortAds]);
+
+  const {
+    t,
+    loading: translatingShort,
+    failed: translationFailed,
+    retry: retryTranslation,
+    isRtl,
+  } = useCardTranslation(shortTranslatableTexts, {
+    protectedTokens: [currentItem?.creatorName, currentStay?.hostName],
+  });
+
   // Reactive social state for active Short
   const [likesCount, setLikesCount] = useState(currentItem?.likes || 0);
   const [liked, setLiked] = useState(currentItem?.liked || false);
@@ -374,7 +416,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           : false
       );
       api
-        .recordStayView(currentStay.id)
+        .recordStayView(currentStay.id, getViewSessionId())
         .then(res => {
           if (res.views) {
             setViewsCount(res.views);
@@ -385,7 +427,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     }
 
     if (currentItem.kind === 'post') {
-      fetch(`/api/posts/${encodeURIComponent(currentItem.id)}/view`, { method: 'POST' }).catch(() => {});
+      fetch(`/api/posts/${encodeURIComponent(currentItem.id)}/view`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: getViewSessionId() }),
+      })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (data && typeof data.views === 'number') {
+            setViewsCount(data.views);
+          }
+        })
+        .catch(() => {});
     }
 
     if (videoRef.current) {
@@ -396,6 +449,29 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       setIsPlaying(true);
     }
   }, [safeIndex, currentItem?.key]);
+
+  // Listen for live SSE engagement updates (views, likes, followers)
+  useEffect(() => {
+    if (!currentItem) return;
+    const ownerKey = (currentStay?.ownerEmail || currentStay?.owner || currentItem.ownerEmail || '').toLowerCase();
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      if (!detail) return;
+      if (detail.targetType === 'short' && currentItem.kind === 'post' && detail.targetId === currentItem.id) {
+        if (typeof detail.viewsCount === 'number') setViewsCount(detail.viewsCount);
+        if (typeof detail.likesCount === 'number') setLikesCount(detail.likesCount);
+      } else if (detail.targetType === 'listing' && currentStay && detail.targetId === currentStay.id) {
+        if (typeof detail.viewsCount === 'number' && currentItem.kind === 'stay') setViewsCount(detail.viewsCount);
+        if (typeof detail.likesCount === 'number' && currentItem.kind === 'stay') setLikesCount(detail.likesCount);
+      } else if (detail.targetType === 'owner_follow' && String(detail.targetId || '').toLowerCase() === ownerKey) {
+        if (currentStay && typeof detail.followerCount === 'number') {
+          onUpdateStay?.(currentStay.id, { hostFollowerCount: detail.followerCount });
+        }
+      }
+    };
+    window.addEventListener('airbus:engagement-update', handler);
+    return () => window.removeEventListener('airbus:engagement-update', handler);
+  }, [currentItem?.id, currentItem?.kind, currentItem?.ownerEmail, currentStay?.id, currentStay?.ownerEmail, currentStay?.owner]);
 
   // Synchronize video volume & optional audio layers (song + voice-over)
   useEffect(() => {
@@ -595,9 +671,11 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       return;
     }
 
-    const newLiked = !liked;
+    const prevLiked = liked;
+    const prevLikesCount = likesCount;
+    const newLiked = !prevLiked;
     setLiked(newLiked);
-    setLikesCount(prev => (newLiked ? prev + 1 : Math.max(0, prev - 1)));
+    setLikesCount(newLiked ? prevLikesCount + 1 : Math.max(0, prevLikesCount - 1));
 
     try {
       if (currentItem.kind === 'post') {
@@ -610,8 +688,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         setLikesCount(res.likesCount);
         onUpdateStay?.(currentStay.id, { likesCount: res.likesCount });
       }
-    } catch {
-      setLiked(!newLiked);
+    } catch (err: any) {
+      setLiked(prevLiked);
+      setLikesCount(prevLikesCount);
+      if (err?.status === 401) {
+        onOpenAuth?.();
+      }
     }
   };
 
@@ -623,14 +705,20 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       return;
     }
     const targetEmail = currentStay?.owner || currentItem.ownerEmail;
-    const newFollowing = !isFollowing;
+    const prevFollowing = isFollowing;
+    const newFollowing = !prevFollowing;
     setIsFollowing(newFollowing);
     try {
       const res = await api.toggleFollowHost(targetEmail);
       setIsFollowing(res.isFollowing);
       if (currentStay) onUpdateStay?.(currentStay.id, { hostFollowerCount: res.followerCount });
-    } catch {
-      setIsFollowing(!newFollowing);
+    } catch (err: any) {
+      setIsFollowing(prevFollowing);
+      if (err?.status === 401) {
+        onOpenAuth?.();
+      } else if (err?.message) {
+        showToast?.(err.message);
+      }
     }
   };
 
@@ -1059,7 +1147,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             >
               <ThumbsUp className={`w-5 h-5 ${liked ? 'fill-current' : ''}`} />
             </span>
-            <span className="text-[10px] font-bold drop-shadow">{likesCount}</span>
+            <span className="text-[10px] font-bold drop-shadow">{formatCount(likesCount)}</span>
           </button>
 
           {/* Comments */}
@@ -1072,7 +1160,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             <span className={`${SHORTS_TOUCH_TARGET.actionButtonClass} rounded-full bg-black/60 hover:bg-black/80 flex items-center justify-center backdrop-blur-md`}>
               <MessageSquare className="w-5 h-5" />
             </span>
-            <span className="text-[10px] font-bold drop-shadow">{localComments.length}</span>
+            <span className="text-[10px] font-bold drop-shadow">{formatCount(localComments.length)}</span>
           </button>
 
           {/* Save */}
@@ -1090,7 +1178,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               >
                 <Heart className={`w-5 h-5 ${isSaved ? 'fill-current' : ''}`} />
               </span>
-              <span className="text-[10px] font-bold drop-shadow">{isSaved ? 'Saved' : 'Save'}</span>
+              <span className="text-[10px] font-bold drop-shadow">{t(isSaved ? 'Saved' : 'Save')}</span>
             </button>
           )}
 
@@ -1104,7 +1192,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             <span className={`${SHORTS_TOUCH_TARGET.actionButtonClass} rounded-full bg-black/60 hover:bg-black/80 flex items-center justify-center backdrop-blur-md`}>
               <Share2 className="w-5 h-5" />
             </span>
-            <span className="text-[10px] font-bold drop-shadow">Share</span>
+            <span className="text-[10px] font-bold drop-shadow">{t('Share')}</span>
           </button>
 
           {/* Audio Disc — ONLY rendered when Short has a song or voice-over attached */}
@@ -1124,6 +1212,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
         {/* Z-LAYER 3: ZONE 3 — Bottom-Left Info Block */}
         <div
+          dir={isRtl ? 'rtl' : 'ltr'}
           className="relative mt-auto pt-12 px-3.5 bg-gradient-to-t from-black/95 via-black/80 to-transparent text-white flex flex-col gap-1.5 pointer-events-none"
           style={{
             paddingBottom: hasShortFooterAds
@@ -1133,6 +1222,26 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             zIndex: SHORTS_Z_INDEX.infoAndActionRail,
           }}
         >
+          {(translatingShort || translationFailed) && (
+            <div className="pointer-events-auto flex items-center gap-2 text-[10px]">
+              {translatingShort ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/60 text-purple-300 font-semibold">
+                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                  <span>Translating...</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={retryTranslation}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/70 text-amber-300 hover:underline font-semibold cursor-pointer"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Translation unavailable — Retry</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Creator Row + Inline Follow + Views */}
           <div className="flex items-center gap-2 min-w-0 pointer-events-auto">
             <span className="text-xs sm:text-sm font-extrabold truncate">@{currentItem.creatorName}</span>
@@ -1146,11 +1255,14 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               }`}
             >
               {isFollowing ? <UserCheck className="w-3 h-3" /> : <UserPlus className="w-3 h-3" />}
-              <span>{isFollowing ? 'Following' : 'Follow'}</span>
+              <span>{t(isFollowing ? 'Following' : 'Follow')}</span>
             </button>
-            <span className="text-[11px] text-stone-300 flex items-center gap-1 ml-auto shrink-0">
+            <span
+              className="text-[11px] text-stone-300 flex items-center gap-1 ml-auto shrink-0"
+              title={`${viewsCount.toLocaleString()} views`}
+            >
               <Eye className="w-3 h-3" />
-              {viewsCount.toLocaleString()}
+              {formatCount(viewsCount)}
             </span>
           </div>
 
@@ -1158,7 +1270,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           {isUnavailable || !currentStay ? (
             <div className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-200 text-xs font-bold">
               <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
-              <span>Listing unavailable</span>
+              <span>{t('Listing unavailable')}</span>
             </div>
           ) : (
             <div className="pointer-events-auto min-w-0">
@@ -1166,11 +1278,11 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 onClick={() => handleListingActionClick('book')}
                 className="text-sm font-extrabold leading-tight truncate cursor-pointer hover:text-pink-300"
               >
-                {currentStay.title}
+                {t(currentStay.title)}
               </h3>
               <div className="flex items-center gap-1.5 text-[11px] text-stone-300 truncate">
                 <MapPin className="w-3 h-3 text-[#ff2e93] shrink-0" />
-                <span className="truncate">{currentStay.location}</span>
+                <span className="truncate">{t(currentStay.location)}</span>
                 <span aria-hidden="true">·</span>
                 <span className="text-amber-400 font-bold flex items-center gap-0.5 shrink-0">
                   <Star className="w-3 h-3 fill-current" />
@@ -1185,7 +1297,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           {/* Caption (Collapsed to 2 lines with "more" toggle) */}
           <div className="pointer-events-auto text-xs text-stone-200 leading-snug">
             <p className={`${captionExpanded ? 'max-h-20 overflow-y-auto' : 'line-clamp-2'} break-words`}>
-              {currentItem.caption}
+              {t(currentItem.caption)}
             </p>
             {currentItem.caption.length > 75 && (
               <button
@@ -1193,7 +1305,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 onClick={() => setCaptionExpanded(e => !e)}
                 className="text-[11px] font-bold text-stone-400 hover:text-white cursor-pointer"
               >
-                {captionExpanded ? 'less' : 'more'}
+                {t(captionExpanded ? 'less' : 'more')}
               </button>
             )}
           </div>
@@ -1201,7 +1313,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           {/* Hashtags */}
           {currentItem.hashtags.length > 0 && (
             <div className="text-[11px] font-semibold text-sky-300 truncate">
-              {currentItem.hashtags.join(' ')}
+              {currentItem.hashtags.map(tag => t(tag)).join(' ')}
             </div>
           )}
 
@@ -1228,6 +1340,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
         {/* Z-LAYER 3: ZONE 3B — Dedicated 5 Listing Navigation Buttons Row */}
         <div
+          dir={isRtl ? 'rtl' : 'ltr'}
           className="absolute inset-x-2.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar pointer-events-auto"
           style={{
             bottom: hasShortFooterAds
@@ -1242,7 +1355,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             onClick={() => handleListingActionClick('book')}
             className="min-h-[44px] px-3 rounded-xl bg-[#e4002b] hover:bg-[#c90026] disabled:bg-stone-700 disabled:text-stone-400 disabled:cursor-not-allowed text-white text-[11px] font-extrabold shrink-0 shadow cursor-pointer"
           >
-            Book now
+            {t('Book now')}
           </button>
           <button
             type="button"
@@ -1251,7 +1364,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             className="min-h-[44px] px-2.5 rounded-xl bg-black/75 hover:bg-black/90 disabled:opacity-45 disabled:cursor-not-allowed border border-white/20 text-white text-[11px] font-bold flex items-center gap-1 shrink-0 backdrop-blur-md cursor-pointer"
           >
             <Calendar className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-            <span>Availability</span>
+            <span>{t('Availability')}</span>
           </button>
           <button
             type="button"
@@ -1260,7 +1373,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             className="min-h-[44px] px-2.5 rounded-xl bg-black/75 hover:bg-black/90 disabled:opacity-45 disabled:cursor-not-allowed border border-white/20 text-white text-[11px] font-bold flex items-center gap-1 shrink-0 backdrop-blur-md cursor-pointer"
           >
             <MessageSquare className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span>Chat host</span>
+            <span>{t('Chat host')}</span>
           </button>
           <button
             type="button"
@@ -1269,7 +1382,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             className="min-h-[44px] px-2.5 rounded-xl bg-black/75 hover:bg-black/90 disabled:opacity-45 disabled:cursor-not-allowed border border-white/20 text-white text-[11px] font-bold flex items-center gap-1 shrink-0 backdrop-blur-md cursor-pointer"
           >
             <BadgeDollarSign className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>Negotiate</span>
+            <span>{t('Negotiate')}</span>
           </button>
           <button
             type="button"
@@ -1278,7 +1391,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             className="min-h-[44px] px-2.5 rounded-xl bg-[#16a34a]/90 hover:bg-[#15803d] disabled:bg-stone-800 disabled:text-stone-400 disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
           >
             <PhoneCall className="w-3.5 h-3.5 shrink-0" />
-            <span>Book direct on WhatsApp</span>
+            <span>{t('Book direct on WhatsApp')}</span>
           </button>
         </div>
 
@@ -1333,9 +1446,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 text-[9px] leading-none">
                         <span className="font-extrabold uppercase tracking-wider text-pink-400">
-                          Sponsored
+                          {t('Sponsored')}
                         </span>
-                        {ad.tag && <span className="text-stone-400 truncate">· {ad.tag}</span>}
+                        {ad.tag && <span className="text-stone-400 truncate">· {t(ad.tag)}</span>}
                         {remLabel && (
                           <span className="ml-auto inline-flex items-center gap-0.5 text-stone-400 shrink-0">
                             <Clock className="w-2.5 h-2.5" />
@@ -1343,7 +1456,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           </span>
                         )}
                       </div>
-                      <p className="text-[11px] font-bold text-white truncate mt-0.5">{ad.title}</p>
+                      <p className="text-[11px] font-bold text-white truncate mt-0.5">{t(ad.title)}</p>
                     </div>
                     {safeHref && (
                       <a
@@ -1356,7 +1469,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         }}
                         className="px-2.5 py-1 rounded-full bg-white text-stone-950 text-[10px] font-extrabold whitespace-nowrap shrink-0 flex items-center gap-1 hover:bg-stone-200"
                       >
-                        <span>{safeHref.startsWith('tel:') ? 'Call' : 'Visit'}</span>
+                        <span>{t(safeHref.startsWith('tel:') ? 'Call' : 'Visit')}</span>
                         <ExternalLink className="w-2.5 h-2.5" />
                       </a>
                     )}

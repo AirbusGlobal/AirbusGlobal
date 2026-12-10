@@ -24,6 +24,7 @@ import {
   normalizeKenyanPhone,
 } from '../shared/paymentConstants';
 import { formatEATDateTime } from '../utils/time';
+import { formatCount } from '../utils/formatCount';
 import {
   Plus,
   CreditCard,
@@ -3451,7 +3452,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 </span>
               </div>
               <p className="text-xs text-stone-300 leading-relaxed">
-                Promoting an advert is optional and requires zero Admin approval. As long as your wallet has enough coins, paying immediately debits your wallet, credits AirBus Admin Wallet, and activates the advert on your selected listing footer &amp; related Shorts.
+                Promoting an advert is optional and requires zero Admin approval. As long as your wallet has enough coins, paying immediately debits your wallet, automatically splits the advert fee 50% to Admin Wallet and 50% to the carrying Listing Owner&apos;s wallet, and activates the advert live.
               </p>
             </div>
             <div className="p-4 rounded-2xl bg-white/5 border border-white/10 text-center shrink-0 w-full md:w-auto">
@@ -3586,15 +3587,26 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             </div>
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-stone-100 dark:border-stone-800 text-xs">
-              <div className="text-stone-600 dark:text-stone-400">
-                Total Advert Fee:{' '}
-                <strong className="text-stone-900 dark:text-white font-mono">
-                  KES {(adDays * 100).toLocaleString()}
-                </strong>{' '}
+              <div className="text-stone-600 dark:text-stone-400 flex flex-wrap items-center gap-2">
+                <span>
+                  Total Advert Fee:{' '}
+                  <strong className="text-stone-900 dark:text-white font-mono">
+                    KES {(adDays * 100).toLocaleString()}
+                  </strong>
+                </span>
                 {walletBalance < adDays * 100 ? (
-                  <span className="text-[11px] text-rose-500 font-bold">(Insufficient coins — Deposit M-Pesa first)</span>
+                  <>
+                    <span className="text-[11px] text-rose-500 font-bold">(Insufficient coins — 50% Admin · 50% Listing Owner)</span>
+                    <button
+                      type="button"
+                      onClick={onOpenTopupModal}
+                      className="px-3 py-1 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      Deposit (M-Pesa)
+                    </button>
+                  </>
                 ) : (
-                  <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">(Instant wallet debit &amp; live activation)</span>
+                  <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">(Instant wallet debit · Split 50% Admin / 50% Listing Owner)</span>
                 )}
               </div>
               <button
@@ -4096,8 +4108,21 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         <td className="py-3 px-3 font-mono text-[11px] text-stone-700 dark:text-stone-300">
                           {tx.user}
                         </td>
-                        <td className="py-3 px-3 font-bold capitalize text-stone-900 dark:text-white">
-                          {tx.type === 'advert_expense' ? 'Advert Expense' : String(tx.type || '').replace(/_/g, ' ')}
+                        <td className="py-3 px-3 font-bold text-stone-900 dark:text-white">
+                          <div>
+                            {tx.type === 'advert_expense'
+                              ? 'Advert Expense'
+                              : tx.type === 'advert_owner_share'
+                              ? 'Advert Earnings (50%)'
+                              : tx.type === 'advert_reversal'
+                              ? 'Advert Refund Reversal'
+                              : String(tx.type || '').replace(/_/g, ' ')}
+                          </div>
+                          {tx.note && (
+                            <div className="text-[10px] font-normal text-stone-500 dark:text-stone-400 mt-0.5">
+                              {tx.note}
+                            </div>
+                          )}
                         </td>
                         <td className={`py-3 px-3 font-mono font-bold ${tx.direction === 'credit' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           {tx.direction === 'credit' ? '+' : '-'}KES {Number(tx.amount || 0).toLocaleString()}
@@ -4355,8 +4380,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         </div>
                         <div className="flex items-center justify-between pt-2 border-t border-stone-100 dark:border-stone-800 text-[11px] text-stone-500">
                           <span className="flex items-center gap-2.5">
-                            <span title="Views" className="flex items-center gap-1">
-                              <Eye className="w-3.5 h-3.5" /> {stats?.views ?? post.views ?? 0}
+                            <span title={`${(stats?.views ?? post.views ?? 0).toLocaleString()} views`} className="flex items-center gap-1">
+                              <Eye className="w-3.5 h-3.5" /> {formatCount(stats?.views ?? post.views ?? 0)}
                             </span>
                             <span title="Replays" className="flex items-center gap-1">
                               <RefreshCw className="w-3 h-3" /> {stats?.replays ?? post.replays ?? 0}

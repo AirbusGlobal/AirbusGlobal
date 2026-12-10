@@ -41,6 +41,7 @@ import { TripDatingPage } from './components/trip-dating/TripDatingPage';
 import { Footer } from './components/Footer';
 import { ScrollToTop } from './components/shared/ScrollToTop';
 import { CollectionsPage, CollectionSlug } from './components/CollectionsPage';
+import { TranslationProvider } from './context/TranslationContext';
 import { Lock, Clock } from 'lucide-react';
 import {
   trigger24HourCheckinAlert,
@@ -375,12 +376,14 @@ export default function App() {
         const isLive = item.status === 'live' || item.status === 'PUBLISHED';
         const modState = item.moderationState || (isLive && item.isApprovedByAdmin !== false ? 'APPROVED' : 'PENDING');
         if (modState === 'APPROVED' && isLive) {
-          if (!item.isPlusVVVIP || canViewPlus) {
-            setStays(prev => {
-              const filtered = prev.filter(s => s.id !== item.id);
-              return [item, ...filtered];
-            });
-          }
+          const normalizedItem: Stay = {
+            ...item,
+            plusLocked: item.plusLocked ?? Boolean(item.isPlusVVVIP && !canViewPlus),
+          };
+          setStays(prev => {
+            const filtered = prev.filter(s => s.id !== normalizedItem.id);
+            return [normalizedItem, ...filtered];
+          });
         }
         if (user && item.ownerEmail === user.email) {
           setOwnerStays(prev => {
@@ -419,6 +422,40 @@ export default function App() {
             api.getStays({ limit: 20, sort: 'new' }).then(r => setStays(r.stays || [])).catch(() => {});
           }
           window.dispatchEvent(new CustomEvent('airbus:activity-update', { detail: evt }));
+        } catch {}
+      });
+      es.addEventListener('engagement_update', (e: MessageEvent) => {
+        try {
+          const payload = JSON.parse(e.data || '{}');
+          if (payload.targetType === 'stay' && payload.targetId) {
+            setStays(prev =>
+              prev.map(s =>
+                s.id === payload.targetId
+                  ? {
+                      ...s,
+                      views: typeof payload.viewsCount === 'number' ? payload.viewsCount : s.views,
+                      likesCount: typeof payload.likesCount === 'number' ? payload.likesCount : s.likesCount,
+                    }
+                  : s
+              )
+            );
+          } else if (payload.targetType === 'host' && (payload.ownerEmail || payload.targetId)) {
+            const ownerTarget = String(payload.ownerEmail || payload.targetId).toLowerCase();
+            setStays(prev =>
+              prev.map(s =>
+                (s.ownerEmail || s.owner || '').toLowerCase() === ownerTarget
+                  ? {
+                      ...s,
+                      hostFollowerCount:
+                        typeof payload.followerCount === 'number'
+                          ? payload.followerCount
+                          : s.hostFollowerCount,
+                    }
+                  : s
+              )
+            );
+          }
+          window.dispatchEvent(new CustomEvent('airbus:engagement-update', { detail: payload }));
         } catch {}
       });
       es.addEventListener('open', () => {
@@ -771,6 +808,16 @@ export default function App() {
     } catch (e) {
       console.warn('Referral param error:', e);
     }
+  }, []);
+
+  // Listen for global login requests from nested cards (StayCard, ShortsView, etc.)
+  useEffect(() => {
+    const onRequireAuth = () => {
+      setAuthInitialMode('login');
+      setAuthModalOpen(true);
+    };
+    window.addEventListener('airbus:require-auth', onRequireAuth);
+    return () => window.removeEventListener('airbus:require-auth', onRequireAuth);
   }, []);
 
   // URL Hash Routing Sync (Public site only; /#admin is permanently eliminated)
@@ -1440,6 +1487,12 @@ export default function App() {
   }
 
   return (
+    <TranslationProvider
+      user={user}
+      onLanguageSynced={lang =>
+        setUser(prev => (prev ? { ...prev, preferredLanguage: lang } : prev))
+      }
+    >
     <div className="min-h-screen flex flex-col bg-[#fbfbf8] dark:bg-[#0b0c10] text-[#0a0a0a] dark:text-[#f4f4f2] transition-colors">
       {/* Toast */}
       {toastMessage && (
@@ -2065,5 +2118,6 @@ export default function App() {
       {/* 10. 20-Minute Inactivity Countdown Disclaimer Modal */}
       {renderIdleWarningModal()}
     </div>
+    </TranslationProvider>
   );
 }

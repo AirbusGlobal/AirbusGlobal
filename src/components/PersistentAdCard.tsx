@@ -15,7 +15,10 @@ import {
   Eye,
   MousePointer,
   ChevronRight,
+  RotateCcw,
+  Loader2,
 } from 'lucide-react';
+import { useCardTranslation } from '../context/TranslationContext';
 
 interface PersistentAdCardProps {
   onSelectStay?: (stayId: string) => void;
@@ -85,6 +88,22 @@ export const PersistentAdCard: React.FC<PersistentAdCardProps> = ({
   }, []);
 
   const currentAd: AdSlot | undefined = ads[currentIndex];
+
+  const {
+    t,
+    loading: translatingAd,
+    failed: adTranslationFailed,
+    retry: retryAdTranslation,
+    isRtl,
+  } = useCardTranslation([
+    currentAd?.title,
+    currentAd?.description,
+    'Sponsored · 10 SC/day',
+    'Visit Sponsor',
+    'Advertise here (@ 10 SC/day)',
+    'Advertise Here',
+    'Sponsored',
+  ]);
 
   // Record impression whenever the current ad changes
   useEffect(() => {
@@ -206,7 +225,7 @@ export const PersistentAdCard: React.FC<PersistentAdCardProps> = ({
           <span className="p-1 rounded-xl bg-gradient-to-r from-[#e4002b] to-[#ff2e93] text-white">
             <Megaphone className="w-3.5 h-3.5" />
           </span>
-          <span className="text-xs font-bold">Advertise Here</span>
+          <span className="text-xs font-bold">{t('Advertise Here')}</span>
           <span className="text-[10px] text-amber-400 font-mono font-bold">KES 100/day</span>
         </button>
       </aside>
@@ -236,6 +255,7 @@ export const PersistentAdCard: React.FC<PersistentAdCardProps> = ({
       {/* ============================================================ */}
       {currentAd && (
         <aside
+          dir={isRtl ? 'rtl' : 'ltr'}
           className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-30 w-[calc(100vw-2rem)] max-w-[320px] select-none shadow-[0_14px_45px_rgba(0,0,0,0.5)] rounded-2xl overflow-hidden border border-stone-800 bg-stone-900/95 backdrop-blur-md text-white transition-all duration-300 hover:border-rose-500/70"
           onMouseEnter={() => setIsPaused(true)}
           onMouseLeave={() => setIsPaused(false)}
@@ -251,12 +271,12 @@ export const PersistentAdCard: React.FC<PersistentAdCardProps> = ({
               <div className="flex items-center gap-2">
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-gradient-to-r from-[#e4002b] to-[#ff2e93] text-white shadow-2xs">
                   <Megaphone className="w-2.5 h-2.5" />
-                  <span>Sponsored · 10 SC/day</span>
+                  <span>{t('Sponsored · 10 SC/day')}</span>
                 </span>
 
                 {ads.length > 1 && (
                   <span className="text-[10px] text-stone-400 font-mono">
-                    {currentIndex + 1} of {ads.length}
+                    {currentIndex + 1} / {ads.length}
                   </span>
                 )}
               </div>
@@ -274,6 +294,29 @@ export const PersistentAdCard: React.FC<PersistentAdCardProps> = ({
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
+
+            {(translatingAd || adTranslationFailed) && (
+              <div className="mb-1.5 text-[10px]">
+                {translatingAd ? (
+                  <span className="inline-flex items-center gap-1 text-purple-300">
+                    <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                    <span>Translating...</span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      retryAdTranslation();
+                    }}
+                    className="inline-flex items-center gap-1 text-amber-300 hover:underline cursor-pointer"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    <span>Translation unavailable — Retry</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Clickable Ad Body */}
             <a
@@ -298,14 +341,14 @@ export const PersistentAdCard: React.FC<PersistentAdCardProps> = ({
 
               <div className="flex-1 min-w-0">
                 <h4 className="text-xs font-bold text-white truncate leading-tight hover:text-amber-300 transition-colors">
-                  {currentAd.title}
+                  {t(currentAd.title)}
                 </h4>
                 <p className="text-[10px] text-stone-300 line-clamp-2 mt-0.5 leading-snug">
-                  {currentAd.description}
+                  {t(currentAd.description)}
                 </p>
                 {currentAd.linkUrl && (
                   <div className="mt-1 flex items-center gap-1 text-[9px] font-bold text-rose-400">
-                    <span>Visit Sponsor</span>
+                    <span>{t('Visit Sponsor')}</span>
                     <ExternalLink className="w-2.5 h-2.5" />
                   </div>
                 )}
@@ -323,7 +366,7 @@ export const PersistentAdCard: React.FC<PersistentAdCardProps> = ({
                 className="w-full py-1.5 px-2.5 rounded-xl bg-gradient-to-r from-[#e4002b] to-[#ff2e93] hover:from-[#c90026] hover:to-[#e02680] text-white text-[11px] font-extrabold flex items-center justify-center gap-1.5 shadow-sm cursor-pointer transition-all active:scale-98"
               >
                 <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                <span>Advertise here (@ 10 SC/day)</span>
+                <span>{t('Advertise here (@ 10 SC/day)')}</span>
               </button>
             </div>
           </div>

@@ -27,12 +27,11 @@ interface AuthModalProps {
 }
 
 function validatePassword(pw: string): string | null {
-  if (
-    pw.length < 8 ||
-    !/[a-zA-Z]/.test(pw) ||
-    !/[0-9]/.test(pw) ||
-    !/[^a-zA-Z0-9\s]/.test(pw)
-  ) {
+  const raw = String(pw ?? '');
+  const hasLetter = /[a-zA-Z]/.test(raw) || /\p{L}/u.test(raw);
+  const hasNumber = /[0-9]/.test(raw) || /\p{Nd}/u.test(raw);
+  const hasSymbol = /[^a-zA-Z0-9\s]/.test(raw) && /[^\p{L}\p{N}\s]/u.test(raw);
+  if (raw.length < 8 || !hasLetter || !hasNumber || !hasSymbol) {
     return 'Password must be at least 8 characters and include a mix of letters, numbers, and other characters (e.g. !@#$%).';
   }
   return null;
@@ -62,14 +61,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
 
-  // Public 3-failed-attempts Recovery state (Forgot Password or Forgot Username)
+  // Public 3-failed-attempts Recovery state (Forgot Password or Forgot Username) & Expiring Reset Token
   const [failedAttempts, setFailedAttempts] = useState(0);
   const [showRecoveryPrompt, setShowRecoveryPrompt] = useState(false);
-  const [recoveryMode, setRecoveryMode] = useState<'none' | 'password' | 'username'>('none');
+  const [recoveryMode, setRecoveryMode] = useState<'none' | 'password' | 'username' | 'reset_token'>('none');
   const [recCurrentUsername, setRecCurrentUsername] = useState('');
   const [recNewPassword, setRecNewPassword] = useState('');
   const [recCurrentPassword, setRecCurrentPassword] = useState('');
   const [recNewUsername, setRecNewUsername] = useState('');
+  const [resetTokenInput, setResetTokenInput] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [showResetNewPassword, setShowResetNewPassword] = useState(false);
+  const [showResetConfirmPassword, setShowResetConfirmPassword] = useState(false);
 
   // Sign-Up State
   const [registerUsername, setRegisterUsername] = useState('');
@@ -97,6 +101,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setRecNewPassword('');
       setRecCurrentPassword('');
       setRecNewUsername('');
+      setResetTokenInput('');
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setShowResetNewPassword(false);
+      setShowResetConfirmPassword(false);
       setError(null);
       setRegisterUsername('');
       setRegisterPassword('');
@@ -107,6 +116,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   }, [isOpen, initialMode, initialPortal]);
 
   if (!isOpen) return null;
+
+  const beginRequiredResetFlow = async (identifier: string, portal: 'guest' | 'owner' | 'email', initialError?: string) => {
+    try {
+      const resetRes = await api.requestPasswordReset({ identifier, portal });
+      if (resetRes.resetToken) {
+        setResetTokenInput(resetRes.resetToken);
+      }
+    } catch {
+      // User can also paste a support reset token manually
+    }
+    setRecoveryMode('reset_token');
+    setError(initialError || 'Password reset is required for this account before signing in. Set a new password below.');
+  };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -124,7 +146,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         onLoginSuccess(res.user);
         onClose();
       } catch (err: any) {
-        setError(err.message || 'Invalid email or password.');
+        if (err?.code === 'PASSWORD_RESET_REQUIRED' || err?.requireReset) {
+          await beginRequiredResetFlow(cleanEmail, 'email', err.message);
+        } else {
+          setError(err?.message || 'Could not complete sign-in. Please try again.');
+        }
       } finally {
         setLoading(false);
       }
@@ -138,7 +164,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
     const cleanLoginUsername = loginUsername.trim();
     if (!cleanLoginUsername || !loginPassword) {
-      setError('Please enter your exact username and password.');
+      setError('Please enter your username or email and password.');
       return;
     }
 
@@ -150,12 +176,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onLoginSuccess(res.user);
       onClose();
     } catch (err: any) {
-      const nextCount = typeof err.failedAttempts === 'number' ? err.failedAttempts : failedAttempts + 1;
-      setFailedAttempts(nextCount);
-      if (nextCount >= 3 || err.showRecovery) {
-        setShowRecoveryPrompt(true);
+      if (err?.code === 'PASSWORD_RESET_REQUIRED' || err?.requireReset) {
+        await beginRequiredResetFlow(cleanLoginUsername, selectedPortal, err.message);
+      } else {
+        const nextCount = typeof err.failedAttempts === 'number' ? err.failedAttempts : failedAttempts + 1;
+        setFailedAttempts(nextCount);
+        if (nextCount >= 3 || err.showRecovery) {
+          setShowRecoveryPrompt(true);
+        }
+        setError(err?.message || 'Could not complete sign-in. Please try again.');
       }
-      setError(err.message || 'Username and password did not match.');
     } finally {
       setLoading(false);
     }
@@ -163,8 +193,43 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleRecoverySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedPortal || selectedPortal === 'email' || recoveryMode === 'none') return;
+    if (!selectedPortal || recoveryMode === 'none') return;
     setError(null);
+
+    if (recoveryMode === 'reset_token') {
+      if (!resetTokenInput.trim() || !resetNewPassword) {
+        setError('Reset token and new password are required.');
+        return;
+      }
+      const pwErr = validatePassword(resetNewPassword);
+      if (pwErr) {
+        setError(pwErr);
+        return;
+      }
+      if (resetNewPassword !== resetConfirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
+      setLoading(true);
+      try {
+        const res = await api.confirmPasswordReset({
+          token: resetTokenInput.trim(),
+          newPassword: resetNewPassword,
+        });
+        setFailedAttempts(0);
+        setShowRecoveryPrompt(false);
+        setRecoveryMode('none');
+        onLoginSuccess(res.user);
+        onClose();
+      } catch (err: any) {
+        setError(err?.message || 'Could not reset password. Please check your reset token.');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    if (selectedPortal === 'email') return;
 
     if (recoveryMode === 'password') {
       if (!recCurrentUsername.trim() || !recNewPassword) {
@@ -368,7 +433,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </p>
                 </div>
               </div>
-            ) : selectedPortal === 'email' ? (
+            ) : selectedPortal === 'email' && recoveryMode === 'none' ? (
               /* NEUTRAL ACCOUNT EMAIL + PASSWORD SIGN-IN */
               <div>
                 <div className="flex items-center justify-between mb-3">
@@ -448,7 +513,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </form>
               </div>
             ) : recoveryMode !== 'none' ? (
-              /* RECOVERY FLOW: Forgot Password OR Forgot Username */
+              /* RECOVERY FLOW: Reset Token OR Forgot Password OR Forgot Username */
               <div className="space-y-3">
                 <button
                   type="button"
@@ -459,23 +524,94 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   className="inline-flex items-center gap-1.5 text-xs text-stone-300 hover:text-white cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>Back to {selectedPortal === 'owner' ? 'Host' : 'Guest'} Login</span>
+                  <span>
+                    Back to {selectedPortal === 'owner' ? 'Host' : selectedPortal === 'guest' ? 'Guest' : 'Sign In'}
+                  </span>
                 </button>
 
                 <div className="flex items-center gap-2">
                   <RotateCcw className="w-5 h-5 text-[#22d3ee]" />
                   <h2 className="text-xl font-extrabold font-heading text-white tracking-tight">
-                    {recoveryMode === 'password' ? 'Reset Password' : 'Reset Username'}
+                    {recoveryMode === 'reset_token'
+                      ? 'Set New Password'
+                      : recoveryMode === 'password'
+                      ? 'Reset Password'
+                      : 'Reset Username'}
                   </h2>
                 </div>
                 <p className="text-xs text-stone-300">
-                  {recoveryMode === 'password'
+                  {recoveryMode === 'reset_token'
+                    ? 'Enter your one-time expiring reset token and choose a new unique password.'
+                    : recoveryMode === 'password'
                     ? `Enter your exact ${selectedPortal === 'owner' ? 'Host' : 'Guest'} username to set a new unique password and sign in.`
                     : `Enter your exact ${selectedPortal === 'owner' ? 'Host' : 'Guest'} password to set a new unique username and sign in.`}
                 </p>
 
                 <form onSubmit={handleRecoverySubmit} className="space-y-3">
-                  {recoveryMode === 'password' ? (
+                  {recoveryMode === 'reset_token' ? (
+                    <>
+                      <div>
+                        <label className="text-[11px] font-bold uppercase tracking-wider text-stone-300 block mb-1">
+                          One-Time Reset Token (Expires in 15 min)
+                        </label>
+                        <input
+                          type="text"
+                          value={resetTokenInput}
+                          onChange={e => setResetTokenInput(e.target.value)}
+                          placeholder="Paste reset token"
+                          className="neon-input text-xs font-mono"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-bold uppercase tracking-wider text-stone-300 block mb-1">
+                          New Password (8+ chars, letters, numbers &amp; symbols)
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showResetNewPassword ? 'text' : 'password'}
+                            value={resetNewPassword}
+                            onChange={e => setResetNewPassword(e.target.value)}
+                            placeholder="Choose a strong password"
+                            className="neon-input text-xs pr-10"
+                            minLength={8}
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowResetNewPassword(prev => !prev)}
+                            className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-200 cursor-pointer"
+                            aria-label={showResetNewPassword ? 'Hide password' : 'Show password'}
+                          >
+                            {showResetNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-bold uppercase tracking-wider text-stone-300 block mb-1">
+                          Repeat Password
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showResetConfirmPassword ? 'text' : 'password'}
+                            value={resetConfirmPassword}
+                            onChange={e => setResetConfirmPassword(e.target.value)}
+                            placeholder="Repeat password"
+                            className="neon-input text-xs pr-10"
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowResetConfirmPassword(prev => !prev)}
+                            className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-200 cursor-pointer"
+                            aria-label={showResetConfirmPassword ? 'Hide repeat password' : 'Show repeat password'}
+                          >
+                            {showResetConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  ) : recoveryMode === 'password' ? (
                     <>
                       <div>
                         <label className="text-[11px] font-bold uppercase tracking-wider text-stone-300 block mb-1">
@@ -677,7 +813,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       type="button"
                       onClick={() => {
                         setError(null);
-                        setRegisterPortal(selectedPortal);
+                        if (selectedPortal === 'owner' || selectedPortal === 'guest') {
+                          setRegisterPortal(selectedPortal);
+                        }
                         setIsSignUp(true);
                       }}
                       className="text-[#22d3ee] font-bold hover:underline cursor-pointer"

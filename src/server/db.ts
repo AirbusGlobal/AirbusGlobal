@@ -85,6 +85,8 @@ import {
   WalletYearArchive,
   AdminWalletRollupBucket,
   ListingCollectionJoin,
+  TargetLikeRecord,
+  AdvertRefundRecord,
 } from './types';
 import { PLANS, AMENITY_GROUPS } from '../constants';
 import { audioLibraryService, FREE_AUDIO_LICENSES } from './services/audioLibraryService';
@@ -92,6 +94,46 @@ import { shortJobQueue } from './services/shortJobQueue';
 import { AUDIO_UPLOAD_CONFIG, getShortsTierRules } from '../config/shortsTierConfig';
 import { logger } from './services/ops';
 import { getEATParts } from '../utils/time';
+import {
+  AuthConsistencyReport,
+  ListingVisibilityGuardReport,
+  PasswordResetTokenRecord,
+} from '../types';
+import {
+  applyPublicStayFilters,
+  buildPublicFeedIndex,
+  compareFeedStays,
+  decorateStayVisibilityForViewer,
+  extractCollectionIdsForStay,
+  inspectAndRepairApprovedVisibility,
+  isStayApprovedPublic as canonicalIsStayApprovedPublic,
+  paginateSortedStays,
+} from './services/listingsFeedService';
+import {
+  AuthError,
+  LOGIN_LOCKOUT_DURATION_MS,
+  LOGIN_LOCKOUT_THRESHOLD,
+  LOGIN_LOCKOUT_WINDOW_MS,
+  buildPasswordFingerprint,
+  createPasswordResetRecord,
+  findUserCandidatesByIdentifier,
+  getEffectivePasswordHashForUser,
+  getOwnerEmail,
+  hashPassword,
+  hashResetToken,
+  inspectAuthConsistency,
+  isBcryptHash,
+  normalizeDisplayUsername,
+  normalizeEmail,
+  normalizeIdentifier,
+  normalizeUsername,
+  passwordsTooSimilar,
+  repairAuthDataset,
+  RepairAuthReport,
+  validatePasswordStrength,
+  verifyPassword,
+  wrapLegacySha256WithBcrypt,
+} from './services/authService';
 import {
   PaymentStatus,
   PaymentPurpose,
@@ -105,6 +147,15 @@ import {
   normalizeKenyanPhone,
   stripHtmlTags,
 } from '../shared/paymentConstants';
+import {
+  ADMIN_SHARE_PERCENT,
+  OWNER_SHARE_PERCENT,
+  splitAdvertFee,
+  calculateAdvertFee,
+} from './services/advertSplitService';
+import {
+  TranslationCacheAdapter,
+} from './services/translationService';
 
 export const DEFAULT_SETTINGS: PlatformSettings = {
   adPricePerDay: 100,
@@ -146,148 +197,20 @@ export const ADMIN_SESSION_IDLE_TIMEOUT_MS = Math.max(
   Number(process.env.ADMIN_SESSION_IDLE_TIMEOUT_MS) || 60 * 60 * 1000
 );
 
-export { PLANS, AMENITY_GROUPS };
-
-function legacySha256Password(password: string): string {
-  return crypto.createHash('sha256').update(password + 'airbus_salt_2026').digest('hex');
-}
-
-export function isBcryptHash(hash?: string | null): boolean {
-  return typeof hash === 'string' && /^\$2[aby]\$\d{2}\$/.test(hash);
-}
-
-export function hashPassword(password: string): string {
-  return bcrypt.hashSync(String(password), 10);
-}
-
-export function wrapLegacySha256WithBcrypt(sha256Hex: string): string {
-  return `legacy256$${bcrypt.hashSync(sha256Hex, 10)}`;
-}
-
-export function verifyPassword(password: string, storedHash?: string | null): boolean {
-  const raw = String(password || '');
-  const stored = String(storedHash || '');
-  if (!raw || !stored) return false;
-  if (isBcryptHash(stored)) {
-    return bcrypt.compareSync(raw, stored);
-  }
-  if (stored.startsWith('legacy256$')) {
-    return bcrypt.compareSync(legacySha256Password(raw), stored.slice('legacy256$'.length));
-  }
-  if (/^[a-f0-9]{64}$/i.test(stored)) {
-    return legacySha256Password(raw) === stored;
-  }
-  return false;
-}
-
-export function validatePasswordStrength(password: string): string | null {
-  const raw = String(password || '');
-  if (
-    raw.length < 8 ||
-    !/[a-zA-Z]/.test(raw) ||
-    !/[0-9]/.test(raw) ||
-    !/[^a-zA-Z0-9\s]/.test(raw)
-  ) {
-    return 'Password must be at least 8 characters and include a mix of letters, numbers, and other characters (e.g. !@#$%).';
-  }
-  return null;
-}
-
-export function normalizeUsername(username: string): string {
-  return String(username || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
-}
-
-function levenshteinDistance(a: string, b: string): number {
-  const m = a.length;
-  const n = b.length;
-  if (m === 0) return n;
-  if (n === 0) return m;
-  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
-  for (let i = 1; i <= m; i++) {
-    let prev = dp[0];
-    dp[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const temp = dp[j];
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
-      prev = temp;
-    }
-  }
-  return dp[n];
-}
-
-function buildPasswordFingerprint(password: string): PasswordFingerprint {
-  const raw = String(password || '');
-  const lower = raw.toLowerCase();
-  const stripped = lower.replace(/[^a-z0-9]/g, '');
-  const classes = [
-    /[a-z]/.test(raw) ? 'l' : '',
-    /[A-Z]/.test(raw) ? 'u' : '',
-    /[0-9]/.test(raw) ? 'd' : '',
-    /[^a-zA-Z0-9]/.test(raw) ? 's' : '',
-  ]
-    .filter(Boolean)
-    .join('');
-
-  const shingles = new Set<string>();
-  for (const source of [lower, stripped]) {
-    if (source.length >= 3) {
-      for (let i = 0; i <= source.length - 3; i++) {
-        const gram = source.slice(i, i + 3);
-        const h = crypto
-          .createHash('sha256')
-          .update('airbus_sh_' + gram + '_2026')
-          .digest('hex')
-          .slice(0, 12);
-        shingles.add(h);
-      }
-    }
-  }
-
-  return {
-    exactHash: crypto.createHmac('sha256', 'airbus_fp_key_2026').update(raw).digest('hex'),
-    lowerHash: crypto.createHash('sha256').update(lower + '_lower_2026').digest('hex'),
-    strippedHash: crypto.createHash('sha256').update(stripped + '_strip_2026').digest('hex'),
-    normalizedLength: stripped.length,
-    charClasses: classes,
-    shingleHashes: Array.from(shingles).sort(),
-  };
-}
-
-function passwordsTooSimilar(candidate: PasswordFingerprint, existing?: PasswordFingerprint): boolean {
-  if (!existing) return false;
-  if (candidate.exactHash === existing.exactHash) return true;
-  if (candidate.lowerHash === existing.lowerHash) return true;
-  if (
-    candidate.normalizedLength >= 4 &&
-    existing.normalizedLength >= 4 &&
-    candidate.strippedHash === existing.strippedHash
-  ) {
-    return true;
-  }
-  if (
-    candidate.shingleHashes.length >= 2 &&
-    existing.shingleHashes.length >= 2
-  ) {
-    const setB = new Set(existing.shingleHashes);
-    let intersection = 0;
-    for (const h of candidate.shingleHashes) {
-      if (setB.has(h)) intersection++;
-    }
-    const union = candidate.shingleHashes.length + existing.shingleHashes.length - intersection;
-    if (union > 0 && intersection / union >= 0.55) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function getOwnerEmail(): string {
-  return (process.env.OWNER_EMAIL || 'kamalahari93@gmail.com').trim().toLowerCase();
-}
+export {
+  AuthError,
+  PLANS,
+  AMENITY_GROUPS,
+  getOwnerEmail,
+  hashPassword,
+  isBcryptHash,
+  normalizeEmail,
+  normalizeIdentifier,
+  normalizeUsername,
+  validatePasswordStrength,
+  verifyPassword,
+  wrapLegacySha256WithBcrypt,
+};
 
 const SEED_USERS: User[] = [
   {
@@ -1868,6 +1791,15 @@ class DatabaseStore {
     payload: any;
     ts: number;
   }) => void>();
+  private engagementListeners = new Set<(event: {
+    targetType: 'listing' | 'short' | 'post' | 'trip_dating' | 'host';
+    targetId: string;
+    ownerId?: string;
+    likesCount?: number;
+    viewsCount?: number;
+    followerCount?: number;
+    updatedAt: number;
+  }) => void>();
   private paymentIndexById = new Map<string, PaymentRecord>();
   private paymentIndexByCode = new Map<string, PaymentRecord>();
   private userByEmailIndex = new Map<string, User>();
@@ -1891,6 +1823,7 @@ class DatabaseStore {
     tripDating?: { key: string; ts: number; data: any };
     collections?: Record<string, { ts: number; data: any }>;
   } = {};
+  private lastTranslationOutageAlertAt = 0;
 
   constructor() {
     this.data = this.load();
@@ -1932,6 +1865,9 @@ class DatabaseStore {
   }
 
   public emitFeedApproved(type: 'stay' | 'trip_dating', item: any) {
+    if (type === 'stay' && !canonicalIsStayApprovedPublic(item)) {
+      return;
+    }
     const evt = {
       id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       type,
@@ -1976,14 +1912,61 @@ class DatabaseStore {
     });
   }
 
+  public subscribeEngagementUpdates(
+    listener: (event: {
+      targetType: 'listing' | 'short' | 'post' | 'trip_dating' | 'host';
+      targetId: string;
+      ownerId?: string;
+      likesCount?: number;
+      viewsCount?: number;
+      followerCount?: number;
+      updatedAt: number;
+    }) => void
+  ): () => void {
+    this.engagementListeners.add(listener);
+    return () => {
+      this.engagementListeners.delete(listener);
+    };
+  }
+
+  public emitEngagementUpdate(event: {
+    targetType: 'listing' | 'short' | 'post' | 'trip_dating' | 'host';
+    targetId: string;
+    ownerId?: string;
+    likesCount?: number;
+    viewsCount?: number;
+    followerCount?: number;
+    updatedAt?: number;
+  }) {
+    const payload = {
+      ...event,
+      updatedAt: event.updatedAt || Date.now(),
+    };
+    this.engagementListeners.forEach(fn => {
+      try {
+        fn(payload);
+      } catch (err) {
+        logger.warn('engagement_listener_error', { error: String(err) });
+      }
+    });
+  }
+
   public getMissedApprovedFeed(sinceTs: number, viewerUser?: User | null) {
     const cutoff = Number(sinceTs) || 0;
     const canSeePlus = this.canViewerSeePlus(viewerUser);
     return this.recentApprovedEvents
-      .filter(evt => {
-        if (evt.ts <= cutoff) return false;
-        if (evt.type === 'stay' && evt.item?.isPlusVVVIP && !canSeePlus) return false;
-        return true;
+      .filter(evt => evt.ts > cutoff && (evt.type !== 'stay' || canonicalIsStayApprovedPublic(evt.item)))
+      .map(evt => {
+        if (evt.type === 'stay' && evt.item) {
+          return {
+            ...evt,
+            item: decorateStayVisibilityForViewer(evt.item, {
+              viewerUser,
+              canSeePlus,
+            }),
+          };
+        }
+        return evt;
       })
       .slice()
       .reverse();
@@ -2708,6 +2691,198 @@ class DatabaseStore {
         syncedTripDatingCount: syncedRequestIds.length,
       });
     }
+
+    // Migration v10: Unified engagement tables (follows, targetLikes, targetViews, engagementBaselines),
+    // translation cache store, and advert split metadata normalization (additive, non-destructive)
+    const migrationV10 = 'v10_engagement_and_advert_split';
+    if (!this.data.appliedMigrations.some(m => m.id === migrationV10)) {
+      if (!this.data.follows) this.data.follows = [];
+      if (!this.data.listingLikes) this.data.listingLikes = [];
+      if (!this.data.listingViews) this.data.listingViews = [];
+      if (!this.data.targetLikes) this.data.targetLikes = [];
+      if (!this.data.targetViews) this.data.targetViews = [];
+      if (!this.data.advertRefunds) this.data.advertRefunds = [];
+      if (!this.data.translationCache) this.data.translationCache = {};
+      if (!this.data.engagementBaselines) this.data.engagementBaselines = {};
+
+      // Deduplicate follows and backfill from legacy stays[].hostFollowedByUserEmails
+      const followKeys = new Set<string>();
+      const cleanFollows: FollowRecord[] = [];
+      for (const f of this.data.follows) {
+        const fId = String(f.followerId || '').toLowerCase().trim();
+        const oId = String(f.ownerId || '').toLowerCase().trim();
+        if (!fId || !oId || fId === oId) continue;
+        const key = `${fId}::${oId}`;
+        if (!followKeys.has(key)) {
+          followKeys.add(key);
+          cleanFollows.push({ ...f, followerId: fId, ownerId: oId });
+        }
+      }
+      for (const s of this.data.stays || []) {
+        const oId = String(s.ownerEmail || '').toLowerCase().trim();
+        if (!oId) continue;
+        for (const fEmail of s.hostFollowedByUserEmails || []) {
+          const fId = String(fEmail || '').toLowerCase().trim();
+          if (!fId || fId === oId) continue;
+          const key = `${fId}::${oId}`;
+          if (!followKeys.has(key)) {
+            followKeys.add(key);
+            cleanFollows.push({
+              id: `fol_mig_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              followerId: fId,
+              ownerId: oId,
+              createdAt: Date.now(),
+            });
+          }
+        }
+      }
+      this.data.follows = cleanFollows;
+
+      // Backfill normalized targetLikes from listingLikes + legacy arrays
+      const likeKeys = new Set<string>();
+      const addNormalizedLike = (userIdRaw: string, targetType: 'listing' | 'short' | 'post' | 'trip_dating', targetId: string, createdAt?: number) => {
+        const uId = String(userIdRaw || '').toLowerCase().trim();
+        if (!uId || !targetId) return;
+        const key = `${uId}::${targetType}::${targetId}`;
+        if (!likeKeys.has(key)) {
+          likeKeys.add(key);
+          this.data.targetLikes!.push({
+            id: `tlike_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            userId: uId,
+            targetType,
+            targetId,
+            createdAt: createdAt || Date.now(),
+          });
+        }
+      };
+
+      for (const tl of this.data.targetLikes) {
+        likeKeys.add(`${tl.userId.toLowerCase()}::${tl.targetType}::${tl.targetId}`);
+      }
+      for (const ll of this.data.listingLikes) {
+        addNormalizedLike(ll.userId, 'listing', ll.listingId, ll.createdAt);
+      }
+      for (const s of this.data.stays || []) {
+        for (const uEmail of s.likedByUserEmails || []) {
+          addNormalizedLike(uEmail, 'listing', s.id);
+        }
+      }
+      for (const p of this.data.posts || []) {
+        const tType = p.type === 'short' ? 'short' : 'post';
+        for (const uEmail of p.likedByUserEmails || []) {
+          addNormalizedLike(uEmail, tType, p.id, p.createdAt);
+        }
+      }
+      for (const pr of this.data.tripDatingProfiles || []) {
+        for (const uEmail of pr.likedByUserEmails || []) {
+          addNormalizedLike(uEmail, 'trip_dating', pr.id, pr.createdAt);
+        }
+      }
+
+      // Backfill normalized targetViews from listingViews + viewEvents
+      for (const lv of this.data.listingViews) {
+        const already = this.data.targetViews.some(
+          tv =>
+            tv.targetType === 'listing' &&
+            tv.targetId === lv.listingId &&
+            tv.createdAt === lv.createdAt &&
+            (tv.viewerId === lv.viewerId || tv.sessionId === lv.sessionId)
+        );
+        if (!already) {
+          this.data.targetViews.push({
+            id: lv.id || `tv_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            targetType: 'listing',
+            targetId: lv.listingId,
+            viewerId: lv.viewerId?.toLowerCase().trim(),
+            sessionId: lv.sessionId,
+            createdAt: lv.createdAt || Date.now(),
+          });
+        }
+      }
+      for (const ve of this.data.viewEvents || []) {
+        const post = (this.data.posts || []).find(p => p.id === ve.postId);
+        const tType = post?.type === 'short' ? 'short' : 'post';
+        const viewerLower = String(ve.viewer || '').toLowerCase().trim();
+        this.data.targetViews.push({
+          id: `tv_mig_${ve.postId}_${crypto.randomBytes(2).toString('hex')}`,
+          targetType: tType,
+          targetId: ve.postId,
+          viewerId: viewerLower.includes('@') ? viewerLower : undefined,
+          sessionId: viewerLower.includes('@') ? undefined : viewerLower,
+          createdAt: ve.timestamp || Date.now(),
+        });
+      }
+
+      // Capture baselines so pre-existing seeded display metrics remain consistent
+      const hostBaselineMax = new Map<string, number>();
+      for (const s of this.data.stays || []) {
+        const lCount = this.data.targetLikes.filter(l => l.targetType === 'listing' && l.targetId === s.id).length;
+        this.data.engagementBaselines[`stayLikes:${s.id}`] = Math.max(0, Number(s.likesCount || 0) - lCount);
+        const vCount = this.data.targetViews.filter(v => v.targetType === 'listing' && v.targetId === s.id).length;
+        this.data.engagementBaselines[`stayViews:${s.id}`] = Math.max(0, Number(s.views || 0) - vCount);
+        const oEmail = String(s.ownerEmail || '').toLowerCase().trim();
+        if (oEmail) {
+          const prevMax = hostBaselineMax.get(oEmail) || 0;
+          hostBaselineMax.set(oEmail, Math.max(prevMax, Number(s.hostFollowerCount || 0)));
+        }
+      }
+      for (const [oEmail, maxDisplay] of hostBaselineMax.entries()) {
+        const fCount = this.data.follows.filter(f => f.ownerId.toLowerCase() === oEmail).length;
+        const base = Math.max(0, maxDisplay - fCount);
+        this.data.engagementBaselines[`hostFollows:${oEmail}`] = base;
+        for (const s of this.data.stays || []) {
+          if (String(s.ownerEmail || '').toLowerCase().trim() === oEmail) {
+            s.hostFollowerCount = base + fCount;
+          }
+        }
+      }
+      for (const p of this.data.posts || []) {
+        const tType = p.type === 'short' ? 'short' : 'post';
+        const lCount = this.data.targetLikes.filter(l => l.targetType === tType && l.targetId === p.id).length;
+        this.data.engagementBaselines[`postLikes:${p.id}`] = Math.max(0, Number(p.likes || 0) - lCount);
+        const vCount = this.data.targetViews.filter(v => v.targetType === tType && v.targetId === p.id).length;
+        this.data.engagementBaselines[`postViews:${p.id}`] = Math.max(0, Number(p.views || 0) - vCount);
+      }
+      for (const pr of this.data.tripDatingProfiles || []) {
+        const lCount = this.data.targetLikes.filter(l => l.targetType === 'trip_dating' && l.targetId === pr.id).length;
+        this.data.engagementBaselines[`profileLikes:${pr.id}`] = Math.max(0, Number(pr.likes || 0) - lCount);
+        const vCount = this.data.targetViews.filter(v => v.targetType === 'trip_dating' && v.targetId === pr.id).length;
+        this.data.engagementBaselines[`profileViews:${pr.id}`] = Math.max(0, Number(pr.views || 0) - vCount);
+      }
+
+      // Normalize advert split metadata additively without mutating existing wallet balances
+      for (const ad of this.data.adRequests || []) {
+        const stay = (this.data.stays || []).find(s => s.id === (ad.carrier_listing_id || ad.stayId || ad.listingId));
+        ad.carrier_listing_id = ad.carrier_listing_id || ad.stayId || ad.listingId;
+        ad.ownerId = ad.ownerId || (stay?.ownerEmail ? stay.ownerEmail.toLowerCase().trim() : undefined);
+        const fee = Math.floor(Number(ad.fee ?? ad.totalAmount ?? 0));
+        if (fee > 0 && (ad.adminShare === undefined || ad.ownerShare === undefined)) {
+          ad.fee = fee;
+          // Preserve actual historical split if already recorded, otherwise store nominal 50/50 only if ownerTxId exists
+          if (ad.ownerTxId) {
+            const split = splitAdvertFee(fee);
+            ad.ownerShare = ad.ownerShare ?? split.ownerShare;
+            ad.adminShare = ad.adminShare ?? split.adminShare;
+          } else {
+            ad.adminShare = fee;
+            ad.ownerShare = 0;
+          }
+        }
+      }
+
+      this.data.appliedMigrations.push({
+        id: migrationV10,
+        appliedAt: Date.now(),
+        snapshot: { backfillCompleted: true },
+      });
+      this.save();
+      logger.info('migration_applied', {
+        migrationId: migrationV10,
+        followsCount: this.data.follows.length,
+        targetLikesCount: this.data.targetLikes.length,
+        targetViewsCount: this.data.targetViews.length,
+      });
+    }
   }
 
   public rollbackMigration(migrationId: string): boolean {
@@ -3215,6 +3390,11 @@ class DatabaseStore {
           if (!parsed.follows) parsed.follows = [];
           if (!parsed.listingLikes) parsed.listingLikes = [];
           if (!parsed.listingViews) parsed.listingViews = [];
+          if (!parsed.targetLikes) parsed.targetLikes = [];
+          if (!parsed.targetViews) parsed.targetViews = [];
+          if (!parsed.advertRefunds) parsed.advertRefunds = [];
+          if (!parsed.translationCache) parsed.translationCache = {};
+          if (!parsed.engagementBaselines) parsed.engagementBaselines = {};
           if (!parsed.autoShorts) parsed.autoShorts = [];
           if (!parsed.boosts) parsed.boosts = [];
           if (!parsed.sponsorSlots) parsed.sponsorSlots = [];
@@ -3754,6 +3934,11 @@ class DatabaseStore {
       listing_audio: [],
       short_analytics: {},
       audioReports: [],
+      targetLikes: [],
+      targetViews: [],
+      advertRefunds: [],
+      translationCache: {},
+      engagementBaselines: {},
       wishlists: [
         { userEmail: 'guest@airbus.ke', stayId: 's1' },
         { userEmail: 'guest@airbus.ke', stayId: 's4' },
@@ -3821,9 +4006,13 @@ class DatabaseStore {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
-      fs.writeFileSync(DB_FILE, JSON.stringify(d, null, 2), 'utf-8');
+      const serialized = JSON.stringify(d, null, 2);
+      const tmpFile = `${DB_FILE}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
+      fs.writeFileSync(tmpFile, serialized, 'utf-8');
+      fs.renameSync(tmpFile, DB_FILE);
     } catch (e) {
       console.error('Error saving DB file:', e);
+      throw e;
     }
   }
 
@@ -3948,7 +4137,7 @@ class DatabaseStore {
           continue;
         }
 
-        // Strict expiry: mark expired immediately & hide host listings from public feeds
+        // Strict expiry: mark plan/subscription expired without hiding already-approved public listings
         plan.status = 'expired';
         changed = true;
 
@@ -3963,18 +4152,12 @@ class DatabaseStore {
           }
         }
 
-        this.data.stays.forEach(s => {
-          if (s.ownerEmail?.toLowerCase().trim() === cleanEmail && s.status === 'live') {
-            s.status = 'expired'; // Remains visible in Owner Dashboard, hidden from public feeds!
-          }
-        });
-
         this.createNotification({
           id: 'notif_exp_' + now + '_' + Math.random().toString(36).slice(2, 6),
           userEmail: cleanEmail,
-          title: 'Subscription Expired — Listings Hidden',
+          title: 'Hosting Subscription Expired',
           message:
-            'Your hosting subscription has expired. Your listings are temporarily hidden from public feeds until you activate or renew a subscription.',
+            'Your hosting subscription has expired. Renew your subscription from your Host wallet to submit new listings or boost listings.',
           read: false,
           link: '/#owner',
           type: 'subscription',
@@ -4127,16 +4310,16 @@ class DatabaseStore {
     this.credByPortalKeyIndex.clear();
 
     for (const u of this.data.users || []) {
-      const emailKey = (u.email || '').trim().toLowerCase();
+      const emailKey = normalizeEmail(u.email || '');
       if (emailKey) this.userByEmailIndex.set(emailKey, u);
-      const uNameKey = (u.username || u.name || '').trim().toLowerCase();
+      const uNameKey = normalizeIdentifier(u.username || u.name || '');
       if (uNameKey) this.userByLowerUsernameIndex.set(uNameKey, u);
     }
 
     const indexCreds = (list?: CredentialRecord[]) => {
       for (const c of list || []) {
-        const uKey = `${c.portal}:u:${(c.username || '').trim().toLowerCase()}`;
-        const eKey = `${c.portal}:e:${(c.userEmail || '').trim().toLowerCase()}`;
+        const uKey = `${c.portal}:u:${normalizeIdentifier(c.username || '')}`;
+        const eKey = `${c.portal}:e:${normalizeEmail(c.userEmail || '')}`;
         this.credByPortalKeyIndex.set(uKey, c);
         this.credByPortalKeyIndex.set(eKey, c);
       }
@@ -4147,15 +4330,24 @@ class DatabaseStore {
 
   public upgradeLegacyPasswordHashIfNeeded(user: User, plaintextPassword: string) {
     if (!user || !plaintextPassword) return;
-    if (user.passwordHash && isBcryptHash(user.passwordHash)) return;
-    const upgraded = hashPassword(plaintextPassword);
+    const storeList =
+      user.role === 'owner'
+        ? this.data.hostCredentials || []
+        : user.role === 'guest'
+        ? this.data.guestCredentials || []
+        : [];
+    const matchedCred = storeList.find(
+      c => c.userId === user.id || normalizeEmail(c.userEmail) === normalizeEmail(user.email)
+    );
+    const userIsBcrypt = isBcryptHash(user.passwordHash);
+    const credMatchesUser = !matchedCred || matchedCred.passwordHash === user.passwordHash;
+    if (userIsBcrypt && credMatchesUser) return;
+
+    const upgraded = userIsBcrypt ? user.passwordHash! : hashPassword(plaintextPassword);
     user.passwordHash = upgraded;
-    for (const list of [this.data.guestCredentials || [], this.data.hostCredentials || []]) {
-      const cred = list.find(c => c.userId === user.id || c.userEmail.toLowerCase() === user.email.toLowerCase());
-      if (cred) {
-        cred.passwordHash = upgraded;
-        cred.updatedAt = Date.now();
-      }
+    if (matchedCred) {
+      matchedCred.passwordHash = upgraded;
+      matchedCred.updatedAt = Date.now();
     }
     this.save();
   }
@@ -4166,6 +4358,7 @@ class DatabaseStore {
     if (!this.data.hostCredentials) this.data.hostCredentials = [];
     if (!this.data.authSessions) this.data.authSessions = {};
     if (!this.data.failedLoginAttempts) this.data.failedLoginAttempts = {};
+    if (!this.data.passwordResetTokens) this.data.passwordResetTokens = [];
 
     let changed = false;
 
@@ -4173,6 +4366,8 @@ class DatabaseStore {
       if (user.role === 'admin') {
         if (!user.username) {
           user.username = 'KamalaHari';
+          user.normalizedUsername = normalizeIdentifier('KamalaHari');
+          user.normalizedEmail = normalizeEmail(user.email);
           user.portal = 'admin';
           changed = true;
         }
@@ -4199,12 +4394,22 @@ class DatabaseStore {
         user.username = user.name.replace(/\s+/g, '') || user.email.split('@')[0];
         changed = true;
       }
+      if (!user.normalizedUsername) {
+        user.normalizedUsername = normalizeIdentifier(user.username);
+        changed = true;
+      }
+      if (!user.normalizedEmail) {
+        user.normalizedEmail = normalizeEmail(user.email);
+        changed = true;
+      }
       if (!user.portal) {
         user.portal = portal;
         changed = true;
       }
 
-      const existingCred = store.find(c => c.userEmail.toLowerCase() === user.email.toLowerCase());
+      const existingCred = store.find(
+        c => c.userId === user.id || normalizeEmail(c.userEmail) === normalizeEmail(user.email)
+      );
       if (!existingCred) {
         const defaultRawPass =
           user.email === 'guest@airbus.ke'
@@ -4232,13 +4437,18 @@ class DatabaseStore {
           portal,
           username: user.username,
           normalizedUsername: normalizeUsername(user.username),
-          userEmail: user.email.toLowerCase(),
+          normalizedIdentifier: normalizeIdentifier(user.username),
+          userEmail: normalizeEmail(user.email),
           userId: user.id,
           passwordHash: rawPassHash,
           passwordFingerprint: fp,
           createdAt: user.createdAt || Date.now(),
           updatedAt: Date.now(),
         });
+        changed = true;
+      } else if (user.passwordHash && isBcryptHash(user.passwordHash) && existingCred.passwordHash !== user.passwordHash) {
+        existingCred.passwordHash = user.passwordHash;
+        existingCred.updatedAt = Date.now();
         changed = true;
       }
     }
@@ -4254,13 +4464,27 @@ class DatabaseStore {
   }
 
   public assertUsernameUnique(username: string, excludeUserId?: string) {
-    const trimmed = String(username || '').trim();
+    const trimmed = normalizeDisplayUsername(username);
     if (trimmed.length < 3) {
-      throw new Error('Username must be at least 3 characters.');
+      throw new AuthError('Username must be at least 3 characters.', { status: 400, code: 'INVALID_USERNAME' });
     }
-    const norm = normalizeUsername(trimmed);
-    if (norm.length < 3) {
-      throw new Error('Username must contain at least 3 letters or numbers.');
+    const norm = normalizeIdentifier(trimmed);
+    const alnumNorm = normalizeUsername(trimmed);
+    const activeUserIds = new Set((this.data.users || []).map(u => u.id));
+
+    for (const u of this.data.users || []) {
+      if (excludeUserId && u.id === excludeUserId) continue;
+      const uNorm = normalizeIdentifier(u.username || u.name || '');
+      const uAlnum = normalizeUsername(u.username || u.name || '');
+      if (
+        (uNorm && uNorm === norm) ||
+        (alnumNorm.length >= 3 && uAlnum.length >= 3 && uAlnum === alnumNorm)
+      ) {
+        throw new AuthError(
+          'This username is already taken or too similar to an existing username. Please choose a different one.',
+          { status: 409, code: 'DUPLICATE_USERNAME' }
+        );
+      }
     }
 
     const allCreds: CredentialRecord[] = [
@@ -4269,32 +4493,50 @@ class DatabaseStore {
     ];
 
     for (const c of allCreds) {
+      if (!activeUserIds.has(c.userId)) continue;
       if (excludeUserId && (c.userId === excludeUserId || c.id === excludeUserId)) continue;
+      const cNorm = normalizeIdentifier(c.username || '');
+      const cAlnum = normalizeUsername(c.username || '');
       if (
-        c.normalizedUsername === norm ||
-        (norm.length >= 3 && c.normalizedUsername.length >= 3 && levenshteinDistance(norm, c.normalizedUsername) <= 1)
+        (cNorm && cNorm === norm) ||
+        (alnumNorm.length >= 3 && cAlnum.length >= 3 && cAlnum === alnumNorm)
       ) {
-        throw new Error('This username is already taken or too similar to an existing username. Please choose a different one.');
+        throw new AuthError(
+          'This username is already taken or too similar to an existing username. Please choose a different one.',
+          { status: 409, code: 'DUPLICATE_USERNAME' }
+        );
       }
     }
+  }
 
-    for (const u of this.data.users) {
+  public assertEmailUnique(email: string, excludeUserId?: string) {
+    const cleanEmail = normalizeEmail(email);
+    if (!cleanEmail) return;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new AuthError('Please provide a valid email address.', { status: 400, code: 'INVALID_EMAIL' });
+    }
+    if (cleanEmail === getOwnerEmail()) {
+      throw new AuthError('This email is reserved and cannot be used for public sign-up.', {
+        status: 403,
+        code: 'RESERVED_IDENTIFIER',
+      });
+    }
+    for (const u of this.data.users || []) {
       if (excludeUserId && u.id === excludeUserId) continue;
-      const uNorm = normalizeUsername(u.username || u.name);
-      if (
-        uNorm &&
-        (uNorm === norm || (norm.length >= 3 && uNorm.length >= 3 && levenshteinDistance(norm, uNorm) <= 1))
-      ) {
-        throw new Error('This username is already taken or too similar to an existing username. Please choose a different one.');
+      if (normalizeEmail(u.email) === cleanEmail) {
+        throw new AuthError('An account with this email address already exists.', {
+          status: 409,
+          code: 'DUPLICATE_EMAIL',
+        });
       }
     }
   }
 
   public assertPasswordUnique(password: string, excludeUserId?: string) {
-    const raw = String(password || '');
+    const raw = String(password ?? '');
     const strengthErr = validatePasswordStrength(raw);
     if (strengthErr) {
-      throw new Error(strengthErr);
+      throw new AuthError(strengthErr, { status: 400, code: 'WEAK_PASSWORD' });
     }
     const candidateFp = buildPasswordFingerprint(raw);
 
@@ -4306,19 +4548,25 @@ class DatabaseStore {
     for (const c of allCreds) {
       if (excludeUserId && (c.userId === excludeUserId || c.id === excludeUserId)) continue;
       if (verifyPassword(raw, c.passwordHash) || passwordsTooSimilar(candidateFp, c.passwordFingerprint)) {
-        throw new Error('Password Rejected choose a stronger password.');
+        throw new AuthError('Password Rejected choose a stronger password.', {
+          status: 409,
+          code: 'PASSWORD_REJECTED',
+        });
       }
     }
 
     for (const u of this.data.users) {
       if (excludeUserId && u.id === excludeUserId) continue;
       if (u.passwordHash && verifyPassword(raw, u.passwordHash)) {
-        throw new Error('Password Rejected choose a stronger password.');
+        throw new AuthError('Password Rejected choose a stronger password.', {
+          status: 409,
+          code: 'PASSWORD_REJECTED',
+        });
       }
     }
   }
 
-  public createAuthSession(user: User, portal: AuthPortal | 'admin'): AuthSession {
+  public createAuthSession(user: User, portal: AuthPortal | 'admin', options?: { skipSave?: boolean }): AuthSession {
     if (!this.data.authSessions) this.data.authSessions = {};
     const token = `sess_${portal}_${crypto.randomUUID()}`;
     const now = Date.now();
@@ -4326,7 +4574,7 @@ class DatabaseStore {
     const session: AuthSession = {
       token,
       userId: user.id,
-      userEmail: user.email.toLowerCase(),
+      userEmail: normalizeEmail(user.email),
       username: user.username || user.name,
       portal,
       role: user.role,
@@ -4336,7 +4584,9 @@ class DatabaseStore {
       expiresAt: now + 30 * 864e5,
     };
     this.data.authSessions[token] = session;
-    this.save();
+    if (!options?.skipSave) {
+      this.save();
+    }
     return session;
   }
 
@@ -4374,8 +4624,8 @@ class DatabaseStore {
       return { user: null, session: null, idleExpired: true };
     }
 
-    const u = this.findUserByEmail(sess.userEmail);
-    if (!u || u.role !== sess.role || u.isSuspended) {
+    const u = this.findUserByEmail(sess.userEmail) || this.data.users.find(x => x.id === sess.userId);
+    if (!u || u.role !== sess.role || u.isSuspended || u.passwordResetRequired) {
       return { user: null, session: null, idleExpired: false };
     }
     if (u.role === 'admin' && u.emailVerified !== true) {
@@ -4423,17 +4673,17 @@ class DatabaseStore {
     }
   }
 
-  public invalidateUserSessions(email: string): number {
-    const clean = (email || '').trim().toLowerCase();
+  public invalidateUserSessions(email: string, options?: { skipSave?: boolean }): number {
+    const clean = normalizeEmail(email);
     if (!clean || !this.data.authSessions) return 0;
     let removed = 0;
     for (const [tok, sess] of Object.entries(this.data.authSessions)) {
-      if ((sess.userEmail || '').trim().toLowerCase() === clean) {
+      if (normalizeEmail(sess.userEmail) === clean) {
         delete this.data.authSessions[tok];
         removed += 1;
       }
     }
-    if (removed > 0) this.save();
+    if (removed > 0 && !options?.skipSave) this.save();
     return removed;
   }
 
@@ -4441,37 +4691,52 @@ class DatabaseStore {
     portal: AuthPortal;
     username: string;
     password: string;
+    email?: string;
     referredByCode?: string;
     phone?: string;
     location?: string;
   }): { user: User; token: string } {
     const portal: AuthPortal = opts.portal === 'owner' ? 'owner' : 'guest';
-    const rawUsername = String(opts.username || '').trim();
-    const rawPassword = String(opts.password || '');
+    const rawUsername = normalizeDisplayUsername(opts.username || '');
+    const rawPassword = String(opts.password ?? '');
+    const suppliedEmail = opts.email ? normalizeEmail(opts.email) : '';
 
-    if (rawUsername.toLowerCase() === getOwnerEmail()) {
-      throw new Error('This identifier is reserved and cannot be used for public sign-up.');
+    if (normalizeIdentifier(rawUsername) === getOwnerEmail() || suppliedEmail === getOwnerEmail()) {
+      throw new AuthError('This identifier is reserved and cannot be used for public sign-up.', {
+        status: 403,
+        code: 'RESERVED_IDENTIFIER',
+      });
     }
 
     this.assertUsernameUnique(rawUsername);
+    if (suppliedEmail) {
+      this.assertEmailUnique(suppliedEmail);
+    }
     this.assertPasswordUnique(rawPassword);
 
     const slug = normalizeUsername(rawUsername) || 'user';
-    const suffix = Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-    const internalEmail = `${slug}_${suffix}@${portal}.airbus.ke`;
+    const suffix = Date.now().toString(36) + crypto.randomBytes(2).toString('hex');
+    const resolvedEmail = suppliedEmail || `${slug}_${suffix}@${portal}.airbus.ke`;
+    this.assertEmailUnique(resolvedEmail);
+
     const passHash = hashPassword(rawPassword);
     const fp = buildPasswordFingerprint(rawPassword);
-    const userId = 'u_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5);
+    const userId = 'u_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex');
     const now = Date.now();
+    const normUser = normalizeIdentifier(rawUsername);
+    const normEmail = normalizeEmail(resolvedEmail);
 
     const newUser: User = {
       id: userId,
       name: rawUsername,
       username: rawUsername,
+      normalizedUsername: normUser,
+      normalizedEmail: normEmail,
       portal,
-      email: internalEmail,
+      email: normEmail,
       role: portal === 'owner' ? 'owner' : 'guest',
       passwordHash: passHash,
+      passwordResetRequired: false,
       phone: opts.phone || '',
       location: opts.location || 'Nairobi, Kenya',
       idVerified: false,
@@ -4484,7 +4749,8 @@ class DatabaseStore {
       portal,
       username: rawUsername,
       normalizedUsername: normalizeUsername(rawUsername),
-      userEmail: internalEmail,
+      normalizedIdentifier: normUser,
+      userEmail: normEmail,
       userId,
       passwordHash: passHash,
       passwordFingerprint: fp,
@@ -4492,38 +4758,300 @@ class DatabaseStore {
       updatedAt: now,
     };
 
-    if (portal === 'owner') {
-      if (!this.data.hostCredentials) this.data.hostCredentials = [];
-      this.data.hostCredentials.push(credRecord);
-    } else {
-      if (!this.data.guestCredentials) this.data.guestCredentials = [];
-      this.data.guestCredentials.push(credRecord);
+    // Atomic transaction snapshot so ANY write or consistency failure rolls back completely
+    const prevUsers = [...(this.data.users || [])];
+    const prevGuestCreds = [...(this.data.guestCredentials || [])];
+    const prevHostCreds = [...(this.data.hostCredentials || [])];
+    const prevWallets = { ...(this.data.wallets || {}) };
+    const prevWalletRecords = { ...(this.data.walletRecords || {}) };
+    const prevHostPlans = { ...(this.data.hostPlans || {}) };
+    const prevNotifications = [...(this.data.notifications || [])];
+    const prevAuthSessions = { ...(this.data.authSessions || {}) };
+    const prevReferrals = { ...(this.data.referrals || {}) };
+    const prevReferralCodes = { ...(this.data.referralCodes || {}) };
+
+    try {
+      if (portal === 'owner') {
+        if (!this.data.hostCredentials) this.data.hostCredentials = [];
+        this.data.hostCredentials.push(credRecord);
+      } else {
+        if (!this.data.guestCredentials) this.data.guestCredentials = [];
+        this.data.guestCredentials.push(credRecord);
+      }
+
+      this.data.users.push(newUser);
+      this.ensureWallet(normEmail);
+      if (newUser.role === 'owner' && !this.data.hostPlans[normEmail]) {
+        this.data.hostPlans[normEmail] = {
+          tier: 'Silver',
+          status: 'pending',
+          expiresAt: 0,
+          graceExpiresAt: 0,
+          hasPaidSubscription: false,
+        };
+        if (!this.data.notifications) this.data.notifications = [];
+        this.data.notifications.unshift({
+          id: 'notif_' + now + '_' + crypto.randomBytes(2).toString('hex'),
+          userEmail: normEmail,
+          title: 'Welcome Host! Please Select a Hosting Plan',
+          message:
+            'To publish short stays publicly, please select a hosting plan (Silver, Diamond, or Gold) and activate via Wallet or M-Pesa.',
+          read: false,
+          link: '/#owner',
+          type: 'subscription',
+          createdAt: now,
+        });
+      }
+
+      if (opts.referredByCode) {
+        this.recordReferralSignup(opts.referredByCode, normEmail);
+      }
+
+      const session = this.createAuthSession(newUser, portal, { skipSave: true });
+      this.rebuildAuthIndexes();
+      this.save();
+
+      return { user: newUser, token: session.token };
+    } catch (err) {
+      this.data.users = prevUsers;
+      this.data.guestCredentials = prevGuestCreds;
+      this.data.hostCredentials = prevHostCreds;
+      this.data.wallets = prevWallets;
+      this.data.walletRecords = prevWalletRecords;
+      this.data.hostPlans = prevHostPlans;
+      this.data.notifications = prevNotifications;
+      this.data.authSessions = prevAuthSessions;
+      this.data.referrals = prevReferrals;
+      this.data.referralCodes = prevReferralCodes;
+      this.rebuildAuthIndexes();
+      throw err;
     }
-
-    this.createUser(newUser);
-    this.rebuildAuthIndexes();
-    this.ensureWallet(internalEmail);
-
-    if (opts.referredByCode) {
-      this.recordReferralSignup(opts.referredByCode, internalEmail);
-    }
-
-    const session = this.createAuthSession(newUser, portal);
-    return { user: newUser, token: session.token };
   }
 
-  private findPortalCredentialByIdentifier(portal: AuthPortal, identifier: string): CredentialRecord | undefined {
-    const cleanLower = String(identifier || '').trim().toLowerCase();
-    if (!cleanLower) return undefined;
-    const indexed =
-      this.credByPortalKeyIndex.get(`${portal}:u:${cleanLower}`) ||
-      this.credByPortalKeyIndex.get(`${portal}:e:${cleanLower}`);
-    if (indexed) return indexed;
+  private recordFailedAttemptAndCheckLockout(attemptKey: string): {
+    count: number;
+    lockedUntil?: number;
+  } {
+    if (!this.data.failedLoginAttempts) this.data.failedLoginAttempts = {};
+    const now = Date.now();
+    const existing = this.data.failedLoginAttempts[attemptKey];
+    const withinWindow = existing && now - existing.updatedAt <= LOGIN_LOCKOUT_WINDOW_MS;
+    const nextCount = withinWindow ? (existing.count || 0) + 1 : 1;
+    const lockedUntil =
+      nextCount >= LOGIN_LOCKOUT_THRESHOLD ? now + LOGIN_LOCKOUT_DURATION_MS : undefined;
+    this.data.failedLoginAttempts[attemptKey] = {
+      count: nextCount,
+      updatedAt: now,
+      lockedUntil,
+    };
+    this.save();
+    return { count: nextCount, lockedUntil };
+  }
 
-    const store = portal === 'owner' ? this.data.hostCredentials || [] : this.data.guestCredentials || [];
-    return store.find(
-      c => c.username.trim().toLowerCase() === cleanLower || c.userEmail.trim().toLowerCase() === cleanLower
-    );
+  private assertNotTemporarilyLocked(attemptKey: string) {
+    const rec = this.data.failedLoginAttempts?.[attemptKey];
+    if (rec?.lockedUntil && rec.lockedUntil > Date.now()) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((rec.lockedUntil - Date.now()) / 1000));
+      throw new AuthError(
+        `Too many failed login attempts for this account. Please try again in ${retryAfterSeconds} seconds or reset your password.`,
+        {
+          status: 429,
+          code: 'ACCOUNT_LOCKED',
+          failedAttempts: rec.count,
+          showRecovery: true,
+          retryAfterSeconds,
+        }
+      );
+    }
+  }
+
+  public authenticateAccount(opts: {
+    portal?: AuthPortal | 'email';
+    identifier: string;
+    password: string;
+  }): { user: User; token: string; session: AuthSession } {
+    const rawIdentifier = String(opts.identifier || '');
+    const cleanNorm = normalizeIdentifier(rawIdentifier);
+    const rawPassword = String(opts.password ?? '');
+    const portalScope = opts.portal === 'owner' || opts.portal === 'guest' ? opts.portal : 'email';
+
+    if (!cleanNorm || !rawPassword) {
+      throw new AuthError('Username/email and password are required.', {
+        status: 400,
+        code: 'MISSING_CREDENTIALS',
+      });
+    }
+
+    const attemptKey = `${portalScope}:${cleanNorm}`;
+    this.assertNotTemporarilyLocked(attemptKey);
+
+    const candidates = findUserCandidatesByIdentifier(this.data, rawIdentifier);
+    if (candidates.length === 0) {
+      const attempt = this.recordFailedAttemptAndCheckLockout(attemptKey);
+      throw new AuthError(
+        attempt.count >= 3
+          ? `No account matched that username or email (Attempt ${attempt.count}). Check for typos or use Forgot Username / Sign Up.`
+          : 'No account found with that username or email.',
+        {
+          status: 401,
+          code: 'USER_NOT_FOUND',
+          failedAttempts: attempt.count,
+          showRecovery: attempt.count >= 3,
+        }
+      );
+    }
+
+    // Prefer user whose role matches requested portal if both roles somehow had distinct identifiers
+    let primaryCandidate: User | undefined;
+    if (portalScope === 'guest' || portalScope === 'owner') {
+      const expectedRole = portalScope === 'owner' ? 'owner' : 'guest';
+      primaryCandidate = candidates.find(u => u.role === expectedRole) || candidates[0];
+    } else {
+      primaryCandidate = candidates[0];
+    }
+
+    // Evaluate password against candidate(s)
+    let matchedUser: User | undefined;
+    let hadCorruptedHash = false;
+    for (const candidate of candidates) {
+      const { hash } = getEffectivePasswordHashForUser(this.data, candidate);
+      if (!hash) {
+        hadCorruptedHash = true;
+        continue;
+      }
+      if (verifyPassword(rawPassword, hash)) {
+        matchedUser = candidate;
+        break;
+      }
+    }
+
+    if (!matchedUser) {
+      if (primaryCandidate.isSuspended) {
+        throw new AuthError(
+          primaryCandidate.suspendedReason || 'This account is suspended. Please contact AirBus Support.',
+          { status: 403, code: 'ACCOUNT_SUSPENDED' }
+        );
+      }
+      if (primaryCandidate.passwordResetRequired || hadCorruptedHash) {
+        if (!primaryCandidate.passwordResetRequired && hadCorruptedHash) {
+          primaryCandidate.passwordResetRequired = true;
+          primaryCandidate.passwordResetReason = 'Missing or invalid password hash detected at login.';
+          this.save();
+        }
+        throw new AuthError(
+          'Password reset is required for this account before signing in. Please set a new password below.',
+          {
+            status: 403,
+            code: 'PASSWORD_RESET_REQUIRED',
+            requireReset: true,
+            resetPortal:
+              primaryCandidate.role === 'owner'
+                ? 'owner'
+                : primaryCandidate.role === 'guest'
+                ? 'guest'
+                : 'admin',
+          }
+        );
+      }
+
+      const attempt = this.recordFailedAttemptAndCheckLockout(attemptKey);
+      if (attempt.lockedUntil) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((attempt.lockedUntil - Date.now()) / 1000));
+        throw new AuthError(
+          `Too many failed login attempts. Account temporarily locked for ${retryAfterSeconds} seconds.`,
+          {
+            status: 429,
+            code: 'ACCOUNT_LOCKED',
+            failedAttempts: attempt.count,
+            showRecovery: true,
+            retryAfterSeconds,
+          }
+        );
+      }
+      throw new AuthError(
+        attempt.count >= 3
+          ? `Username and password did not match (Attempt ${attempt.count}). Please use Forgot Password / Forgot Username below.`
+          : 'Username and password did not match.',
+        {
+          status: 401,
+          code: 'INVALID_CREDENTIALS',
+          failedAttempts: attempt.count,
+          showRecovery: attempt.count >= 3,
+        }
+      );
+    }
+
+    // Account state checks AFTER password verified
+    if (matchedUser.isSuspended) {
+      throw new AuthError(
+        matchedUser.suspendedReason || 'Account is suspended.',
+        { status: 403, code: 'ACCOUNT_SUSPENDED' }
+      );
+    }
+    if (matchedUser.passwordResetRequired) {
+      throw new AuthError(
+        'Password reset is required for this account before signing in. Please set a new password below.',
+        {
+          status: 403,
+          code: 'PASSWORD_RESET_REQUIRED',
+          requireReset: true,
+          resetPortal:
+            matchedUser.role === 'owner' ? 'owner' : matchedUser.role === 'guest' ? 'guest' : 'admin',
+        }
+      );
+    }
+    if (matchedUser.role === 'admin' && matchedUser.emailVerified !== true) {
+      throw new AuthError('Administrator email must be verified before signing in.', {
+        status: 403,
+        code: 'ADMIN_EMAIL_UNVERIFIED',
+      });
+    }
+
+    // Portal isolation check
+    if (portalScope === 'guest' || portalScope === 'owner') {
+      const expectedRole = portalScope === 'owner' ? 'owner' : 'guest';
+      if (matchedUser.role !== expectedRole) {
+        const attempt = this.recordFailedAttemptAndCheckLockout(attemptKey);
+        if (matchedUser.role === 'admin') {
+          throw new AuthError(
+            'This is an Administrator account. Please click "Switch Entrance" and choose "Sign in with Account Email".',
+            {
+              status: 401,
+              code: 'WRONG_PORTAL',
+              failedAttempts: attempt.count,
+              showRecovery: false,
+            }
+          );
+        }
+        const rightPortalLabel = matchedUser.role === 'owner' ? 'Host' : 'Guest';
+        const rightButton = matchedUser.role === 'owner' ? 'Login to Host' : 'Login to Guest';
+        throw new AuthError(
+          `This account is registered under ${rightPortalLabel}. Please click "Switch Entrance" and choose ${rightButton}.`,
+          {
+            status: 401,
+            code: 'WRONG_PORTAL',
+            failedAttempts: attempt.count,
+            showRecovery: false,
+          }
+        );
+      }
+    }
+
+    // Synchronize legacy hashes or diverged portal credential hashes transparently
+    this.upgradeLegacyPasswordHashIfNeeded(matchedUser, rawPassword);
+
+    if (this.data.failedLoginAttempts) {
+      delete this.data.failedLoginAttempts[attemptKey];
+    }
+
+    const sessionPortal: AuthPortal | 'admin' =
+      matchedUser.role === 'admin'
+        ? 'admin'
+        : matchedUser.role === 'owner'
+        ? 'owner'
+        : 'guest';
+    const session = this.createAuthSession(matchedUser, sessionPortal);
+    return { user: matchedUser, token: session.token, session };
   }
 
   public loginPortalUser(opts: {
@@ -4531,120 +5059,222 @@ class DatabaseStore {
     username: string;
     password: string;
   }): { user: User; token: string } {
-    const portal: AuthPortal = opts.portal === 'owner' ? 'owner' : 'guest';
-    const expectedRole = portal === 'owner' ? 'owner' : 'guest';
-    const cleanIdentifier = String(opts.username || '').trim();
-    const cleanLower = cleanIdentifier.toLowerCase();
-    const rawPassword = String(opts.password || '');
+    const res = this.authenticateAccount({
+      portal: opts.portal === 'owner' ? 'owner' : 'guest',
+      identifier: opts.username,
+      password: opts.password,
+    });
+    return { user: res.user, token: res.token };
+  }
 
-    if (!this.data.failedLoginAttempts) this.data.failedLoginAttempts = {};
-    const attemptKey = `${portal}:${normalizeUsername(cleanIdentifier) || '_blank'}`;
+  public requestPasswordReset(opts: {
+    identifier: string;
+    portal?: AuthPortal | 'email';
+    adminInitiated?: boolean;
+  }): {
+    requested: boolean;
+    expiresInMinutes: number;
+    resetToken?: string;
+    userEmail?: string;
+    requiresResetFlow: boolean;
+  } {
+    const candidates = findUserCandidatesByIdentifier(this.data, opts.identifier);
+    if (candidates.length === 0) {
+      if (opts.adminInitiated) {
+        throw new AuthError('User account not found.', { status: 404, code: 'USER_NOT_FOUND' });
+      }
+      return { requested: true, expiresInMinutes: 15, requiresResetFlow: false };
+    }
+    const user =
+      opts.portal === 'owner'
+        ? candidates.find(u => u.role === 'owner') || candidates[0]
+        : opts.portal === 'guest'
+        ? candidates.find(u => u.role === 'guest') || candidates[0]
+        : candidates[0];
 
-    // Indexed trimmed case-insensitive identifier lookup (username OR email) + bcrypt password verify
-    let matchedCred = this.findPortalCredentialByIdentifier(portal, cleanIdentifier);
-
-    if (matchedCred && !verifyPassword(rawPassword, matchedCred.passwordHash)) {
-      matchedCred = undefined;
+    if (user.isSuspended) {
+      throw new AuthError('Suspended accounts cannot reset passwords. Contact support.', {
+        status: 403,
+        code: 'ACCOUNT_SUSPENDED',
+      });
     }
 
-    // Fallback: check canonical users list for matching role + trimmed case-insensitive identifier + password verify and sync credential store
-    if (!matchedCred && cleanLower && rawPassword) {
-      const directUser = this.data.users.find(
-        u =>
-          u.role === expectedRole &&
-          ((u.username || '').trim().toLowerCase() === cleanLower ||
-            (u.name || '').trim().toLowerCase() === cleanLower ||
-            (u.email || '').trim().toLowerCase() === cleanLower) &&
-          verifyPassword(rawPassword, u.passwordHash)
-      );
-      if (directUser) {
-        const freshHash = isBcryptHash(directUser.passwordHash) ? directUser.passwordHash! : hashPassword(rawPassword);
-        const syncedCred: CredentialRecord = {
-          id: `cred_${portal}_${directUser.id}`,
+    if (!this.data.passwordResetTokens) this.data.passwordResetTokens = [];
+    // Invalidate any prior unused reset tokens for this user
+    const now = Date.now();
+    this.data.passwordResetTokens.forEach(t => {
+      if (t.userId === user.id && !t.usedAt) {
+        t.usedAt = now;
+      }
+    });
+
+    const issuedBy = opts.adminInitiated ? 'admin' : 'self_flagged';
+    const { rawToken, record } = createPasswordResetRecord({ user, issuedBy });
+    this.data.passwordResetTokens.unshift(record);
+    if (this.data.passwordResetTokens.length > 500) {
+      this.data.passwordResetTokens.length = 500;
+    }
+    this.save();
+
+    // Security safeguard: only return the raw one-time token directly when initiated by Admin
+    // or when the account was explicitly flagged passwordResetRequired (corrupted/missing hash).
+    const canReturnTokenDirectly = Boolean(opts.adminInitiated || user.passwordResetRequired);
+    return {
+      requested: true,
+      expiresInMinutes: 15,
+      requiresResetFlow: Boolean(user.passwordResetRequired),
+      userEmail: canReturnTokenDirectly ? user.email : undefined,
+      resetToken: canReturnTokenDirectly ? rawToken : undefined,
+    };
+  }
+
+  public confirmPasswordReset(opts: {
+    token: string;
+    newPassword: string;
+  }): { user: User; token: string; message: string } {
+    const cleanToken = String(opts.token || '').trim();
+    const newPassword = String(opts.newPassword ?? '');
+    if (!cleanToken || !newPassword) {
+      throw new AuthError('Reset token and new password are required.', {
+        status: 400,
+        code: 'MISSING_RESET_FIELDS',
+      });
+    }
+
+    const tokenHash = hashResetToken(cleanToken);
+    const record = (this.data.passwordResetTokens || []).find(t => t.tokenHash === tokenHash);
+    if (!record) {
+      throw new AuthError('Invalid password reset token.', {
+        status: 400,
+        code: 'INVALID_RESET_TOKEN',
+      });
+    }
+    if (record.usedAt) {
+      throw new AuthError('This password reset token has already been used.', {
+        status: 400,
+        code: 'RESET_TOKEN_USED',
+      });
+    }
+    if (record.expiresAt <= Date.now()) {
+      throw new AuthError('This password reset token has expired. Please request a new one.', {
+        status: 400,
+        code: 'RESET_TOKEN_EXPIRED',
+      });
+    }
+
+    const user =
+      this.findUserByEmail(record.userEmail) ||
+      this.data.users.find(u => u.id === record.userId);
+    if (!user) {
+      throw new AuthError('Linked user account not found.', { status: 404, code: 'USER_NOT_FOUND' });
+    }
+    if (user.isSuspended) {
+      throw new AuthError('This account is suspended.', { status: 403, code: 'ACCOUNT_SUSPENDED' });
+    }
+
+    this.assertPasswordUnique(newPassword, user.id);
+    const nextHash = hashPassword(newPassword);
+    const nextFp = buildPasswordFingerprint(newPassword);
+
+    user.passwordHash = nextHash;
+    user.passwordResetRequired = false;
+    delete user.passwordResetReason;
+    record.usedAt = Date.now();
+
+    if (user.role !== 'admin') {
+      const portal: AuthPortal = user.role === 'owner' ? 'owner' : 'guest';
+      const store = portal === 'owner' ? this.data.hostCredentials || [] : this.data.guestCredentials || [];
+      let cred = store.find(c => c.userId === user.id || normalizeEmail(c.userEmail) === normalizeEmail(user.email));
+      if (!cred) {
+        const displayName = normalizeDisplayUsername(user.username || user.name || user.email.split('@')[0]);
+        cred = {
+          id: `cred_${portal}_${user.id}`,
           portal,
-          username: (directUser.username || directUser.name).trim(),
-          normalizedUsername: normalizeUsername(directUser.username || directUser.name),
-          userEmail: directUser.email.toLowerCase(),
-          userId: directUser.id,
-          passwordHash: freshHash,
-          passwordFingerprint: buildPasswordFingerprint(rawPassword),
-          createdAt: directUser.createdAt || Date.now(),
+          username: displayName,
+          normalizedUsername: normalizeUsername(displayName),
+          normalizedIdentifier: normalizeIdentifier(displayName),
+          userEmail: normalizeEmail(user.email),
+          userId: user.id,
+          passwordHash: nextHash,
+          passwordFingerprint: nextFp,
+          createdAt: user.createdAt || Date.now(),
           updatedAt: Date.now(),
         };
         if (portal === 'owner') {
           if (!this.data.hostCredentials) this.data.hostCredentials = [];
-          this.data.hostCredentials.push(syncedCred);
+          this.data.hostCredentials.push(cred);
         } else {
           if (!this.data.guestCredentials) this.data.guestCredentials = [];
-          this.data.guestCredentials.push(syncedCred);
+          this.data.guestCredentials.push(cred);
         }
-        matchedCred = syncedCred;
-        this.rebuildAuthIndexes();
-        this.save();
+      } else {
+        cred.passwordHash = nextHash;
+        cred.passwordFingerprint = nextFp;
+        cred.updatedAt = Date.now();
       }
     }
 
-    if (!matchedCred) {
-      // Check opposite portal so a Host accidentally logging in on Guest Entrance (or vice versa) gets a clear message
-      const otherPortal: AuthPortal = portal === 'owner' ? 'guest' : 'owner';
-      const otherRole = otherPortal === 'owner' ? 'owner' : 'guest';
-      const otherCred = this.findPortalCredentialByIdentifier(otherPortal, cleanIdentifier);
-      const matchedOtherCred =
-        (otherCred && verifyPassword(rawPassword, otherCred.passwordHash) ? otherCred : undefined) ||
-        this.data.users.find(
-          u =>
-            u.role === otherRole &&
-            ((u.username || '').trim().toLowerCase() === cleanLower ||
-              (u.name || '').trim().toLowerCase() === cleanLower ||
-              (u.email || '').trim().toLowerCase() === cleanLower) &&
-            verifyPassword(rawPassword, u.passwordHash)
-        );
-
-      const prev = this.data.failedLoginAttempts[attemptKey]?.count || 0;
-      const next = prev + 1;
-      this.data.failedLoginAttempts[attemptKey] = { count: next, updatedAt: Date.now() };
-      this.save();
-
-      if (matchedOtherCred) {
-        const rightLabel = otherPortal === 'owner' ? 'Login to Host' : 'Login to Guest';
-        const err: any = new Error(
-          `This account is registered under ${otherPortal === 'owner' ? 'Host' : 'Guest'}. Please click "Switch Entrance" and choose ${rightLabel}.`
-        );
-        err.failedAttempts = next;
-        err.showRecovery = false;
-        throw err;
+    this.invalidateUserSessions(user.email, { skipSave: true });
+    if (this.data.failedLoginAttempts) {
+      const uNorm = normalizeIdentifier(user.username || user.name || '');
+      const eNorm = normalizeEmail(user.email);
+      for (const p of ['guest', 'owner', 'email']) {
+        delete this.data.failedLoginAttempts[`${p}:${uNorm}`];
+        delete this.data.failedLoginAttempts[`${p}:${eNorm}`];
       }
+    }
 
-      const err: any = new Error(
-        next >= 3
-          ? `Invalid ${portal === 'owner' ? 'Host' : 'Guest'} username or password (Attempt ${next}). Please use Forgot Password / Forgot Username below.`
-          : 'Username and password did not match.'
+    this.rebuildAuthIndexes();
+    const sessionPortal: AuthPortal | 'admin' =
+      user.role === 'admin' ? 'admin' : user.role === 'owner' ? 'owner' : 'guest';
+    const session = this.createAuthSession(user, sessionPortal, { skipSave: true });
+    this.save();
+
+    return {
+      user,
+      token: session.token,
+      message: 'Password has been reset securely. You are now signed in.',
+    };
+  }
+
+  public runAuthConsistencyCheck(options?: { emitAdminAlert?: boolean }): AuthConsistencyReport {
+    const report = inspectAuthConsistency(this.data);
+    this.data.authConsistencyReport = report;
+    if (options?.emitAdminAlert && report.totalIssues > 0) {
+      const adminEmail = this.getAdminEmail();
+      const recentAlert = (this.data.notifications || []).find(
+        n =>
+          normalizeEmail(n.userEmail) === normalizeEmail(adminEmail) &&
+          n.title === 'Auth Consistency Alert' &&
+          Date.now() - n.createdAt < 60 * 60 * 1000
       );
-      err.failedAttempts = next;
-      err.showRecovery = next >= 3;
-      throw err;
+      if (!recentAlert) {
+        this.createNotification({
+          id: `notif_auth_cons_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          userEmail: adminEmail,
+          title: 'Auth Consistency Alert',
+          message: `Auth audit detected ${report.totalIssues} account issue(s): ${report.orphanCredentials} orphan cred(s), ${report.hashMismatches} hash mismatch(es), ${report.missingOrCorruptedHashes} corrupted hash(es).`,
+          read: false,
+          link: '/admin/users',
+          type: 'system',
+          createdAt: Date.now(),
+        });
+      }
     }
+    this.save();
+    return report;
+  }
 
-    const user =
-      this.findUserByEmail(matchedCred.userEmail) ||
-      this.data.users.find(u => u.id === matchedCred!.userId);
-    if (!user || user.role !== expectedRole) {
-      const prev = this.data.failedLoginAttempts[attemptKey]?.count || 0;
-      const next = prev + 1;
-      this.data.failedLoginAttempts[attemptKey] = { count: next, updatedAt: Date.now() };
+  public repairAuthAccounts(options?: { backupPath?: string | null; dryRun?: boolean }): RepairAuthReport {
+    const workingData = options?.dryRun
+      ? (JSON.parse(JSON.stringify(this.data)) as DatabaseSchema)
+      : this.data;
+    const report = repairAuthDataset(workingData, options);
+    if (!options?.dryRun) {
+      this.rebuildAuthIndexes();
       this.save();
-      const err: any = new Error('Account cannot access this portal. Please use the correct Login entrance.');
-      err.failedAttempts = next;
-      err.showRecovery = next >= 3;
-      throw err;
     }
-
-    // Transparently upgrade legacy256$ / sha256 hashes to pure bcrypt upon successful login
-    this.upgradeLegacyPasswordHashIfNeeded(user, rawPassword);
-
-    delete this.data.failedLoginAttempts[attemptKey];
-    const session = this.createAuthSession(user, portal);
-    return { user, token: session.token };
+    return report;
   }
 
   public recoverPortalCredential(opts: {
@@ -4660,10 +5290,11 @@ class DatabaseStore {
       portal === 'owner' ? this.data.hostCredentials || [] : this.data.guestCredentials || [];
 
     if (opts.mode === 'password') {
-      const cleanId = String(opts.currentUsername || '').trim().toLowerCase();
-      const nextPass = String(opts.newPassword || '');
+      const cleanId = normalizeIdentifier(opts.currentUsername || '');
+      const cleanEmail = normalizeEmail(opts.currentUsername || '');
+      const nextPass = String(opts.newPassword ?? '');
       const cred = store.find(
-        c => c.username.trim().toLowerCase() === cleanId || c.userEmail.trim().toLowerCase() === cleanId
+        c => normalizeIdentifier(c.username) === cleanId || normalizeEmail(c.userEmail) === cleanEmail
       );
       if (!cred) {
         throw new Error(
@@ -4676,13 +5307,16 @@ class DatabaseStore {
       cred.passwordFingerprint = buildPasswordFingerprint(nextPass);
       cred.updatedAt = Date.now();
 
-      const user = this.findUserByEmail(cred.userEmail);
+      const user = this.findUserByEmail(cred.userEmail) || this.data.users.find(u => u.id === cred.userId);
       if (!user) throw new Error('Linked account record not found.');
       user.passwordHash = nextHash;
+      user.passwordResetRequired = false;
+      delete user.passwordResetReason;
       this.rebuildAuthIndexes();
 
       if (this.data.failedLoginAttempts) {
-        delete this.data.failedLoginAttempts[`${portal}:${cred.normalizedUsername}`];
+        delete this.data.failedLoginAttempts[`${portal}:${cleanId}`];
+        delete this.data.failedLoginAttempts[`${portal}:${cleanEmail}`];
       }
       const session = this.createAuthSession(user, portal);
       return {
@@ -4693,8 +5327,8 @@ class DatabaseStore {
     }
 
     // mode === 'username'
-    const curPass = String(opts.currentPassword || '');
-    const nextUsername = String(opts.newUsername || '').trim();
+    const curPass = String(opts.currentPassword ?? '');
+    const nextUsername = normalizeDisplayUsername(opts.newUsername || '');
     const cred = store.find(c => verifyPassword(curPass, c.passwordHash));
     if (!cred) {
       throw new Error(
@@ -4702,20 +5336,22 @@ class DatabaseStore {
       );
     }
     this.assertUsernameUnique(nextUsername, cred.userId);
-    const oldNorm = cred.normalizedUsername;
+    const oldNorm = normalizeIdentifier(cred.username);
     cred.username = nextUsername;
     cred.normalizedUsername = normalizeUsername(nextUsername);
+    cred.normalizedIdentifier = normalizeIdentifier(nextUsername);
     cred.updatedAt = Date.now();
 
-    const user = this.findUserByEmail(cred.userEmail);
+    const user = this.findUserByEmail(cred.userEmail) || this.data.users.find(u => u.id === cred.userId);
     if (!user) throw new Error('Linked account record not found.');
     user.username = nextUsername;
+    user.normalizedUsername = normalizeIdentifier(nextUsername);
     user.name = nextUsername;
     this.rebuildAuthIndexes();
 
     if (this.data.failedLoginAttempts) {
       delete this.data.failedLoginAttempts[`${portal}:${oldNorm}`];
-      delete this.data.failedLoginAttempts[`${portal}:${cred.normalizedUsername}`];
+      delete this.data.failedLoginAttempts[`${portal}:${normalizeIdentifier(nextUsername)}`];
     }
     const session = this.createAuthSession(user, portal);
     return {
@@ -4730,10 +5366,12 @@ class DatabaseStore {
     const nextHash = hashPassword(newPassword);
     const nextFp = buildPasswordFingerprint(newPassword);
     user.passwordHash = nextHash;
+    user.passwordResetRequired = false;
+    delete user.passwordResetReason;
 
     const credLists = [this.data.guestCredentials || [], this.data.hostCredentials || []];
     for (const list of credLists) {
-      const cred = list.find(c => c.userId === user.id || c.userEmail.toLowerCase() === user.email.toLowerCase());
+      const cred = list.find(c => c.userId === user.id || normalizeEmail(c.userEmail) === normalizeEmail(user.email));
       if (cred) {
         cred.passwordHash = nextHash;
         cred.passwordFingerprint = nextFp;
@@ -4873,6 +5511,7 @@ class DatabaseStore {
       location?: string;
       bio?: string;
       languages?: string;
+      preferredLanguage?: string;
       photos?: unknown;
       videos?: unknown;
     }
@@ -4884,9 +5523,21 @@ class DatabaseStore {
     if (typeof updates.location === 'string') user.location = updates.location;
     if (typeof updates.bio === 'string') user.bio = updates.bio;
     if (typeof updates.languages === 'string') user.languages = updates.languages;
+    if (typeof updates.preferredLanguage === 'string' && updates.preferredLanguage.trim()) {
+      user.preferredLanguage = updates.preferredLanguage.trim().slice(0, 32);
+    }
     if (updates.photos !== undefined) user.photos = Array.isArray(updates.photos) ? updates.photos.slice(0, 3) : [];
     if (updates.videos !== undefined) user.videos = Array.isArray(updates.videos) ? updates.videos.slice(0, 2) : [];
     this.rebuildAuthIndexes();
+    this.save();
+    return user;
+  }
+
+  public updateUserLanguagePreference(email: string, language: string): User | null {
+    const user = this.findUserByEmail(email);
+    if (!user) return null;
+    const clean = String(language || '').trim().slice(0, 32) || 'English';
+    user.preferredLanguage = clean;
     this.save();
     return user;
   }
@@ -4922,6 +5573,33 @@ class DatabaseStore {
     const previousRole = targetUser.role;
     targetUser.role = opts.newRole;
     targetUser.portal = opts.newRole === 'admin' ? 'admin' : opts.newRole === 'owner' ? 'owner' : 'guest';
+
+    // Synchronize portal credential placement on role transition
+    const removedGuest = (this.data.guestCredentials || []).find(c => c.userId === targetUser.id);
+    const removedHost = (this.data.hostCredentials || []).find(c => c.userId === targetUser.id);
+    const existingCred = removedGuest || removedHost;
+    this.data.guestCredentials = (this.data.guestCredentials || []).filter(c => c.userId !== targetUser.id);
+    this.data.hostCredentials = (this.data.hostCredentials || []).filter(c => c.userId !== targetUser.id);
+    if (opts.newRole !== 'admin') {
+      const nextPortal: AuthPortal = opts.newRole === 'owner' ? 'owner' : 'guest';
+      const targetList = nextPortal === 'owner' ? this.data.hostCredentials : this.data.guestCredentials;
+      const hashToKeep = targetUser.passwordHash || existingCred?.passwordHash || hashPassword(crypto.randomBytes(12).toString('hex'));
+      const displayName = normalizeDisplayUsername(targetUser.username || targetUser.name || targetUser.email.split('@')[0]);
+      targetList.push({
+        id: `cred_${nextPortal}_${targetUser.id}`,
+        portal: nextPortal,
+        username: displayName,
+        normalizedUsername: normalizeUsername(displayName),
+        normalizedIdentifier: normalizeIdentifier(displayName),
+        userEmail: normalizeEmail(targetUser.email),
+        userId: targetUser.id,
+        passwordHash: hashToKeep,
+        passwordFingerprint: existingCred?.passwordFingerprint || buildPasswordFingerprint(hashToKeep),
+        createdAt: existingCred?.createdAt || targetUser.createdAt || Date.now(),
+        updatedAt: Date.now(),
+      });
+    }
+
     this.invalidateUserSessions(targetUser.email);
     this.rebuildAuthIndexes();
     this.createAuditLog({
@@ -5168,6 +5846,10 @@ class DatabaseStore {
         this.data.listing_collections = [];
         this.data.appliedMigrations = preservedMigrations;
         this.data.authSessions = {};
+        this.data.guestCredentials = [];
+        this.data.hostCredentials = [];
+        this.data.failedLoginAttempts = {};
+        this.data.passwordResetTokens = [];
         this.recentApprovedEvents = [];
 
         // Re-apply v1..v4 normalization onto clean factory seed so collections, creditLedgerId & admin_wallet_entries reconcile to 0 anomalies
@@ -5244,19 +5926,9 @@ class DatabaseStore {
     });
   }
 
-  // --- Stays & Powerful Search ---
-  private getStayPublishTimestamp(s: Stay): number {
-    return Number(s.published_at || s.reviewed_at || s.createdAt || 0);
-  }
-
-  public isStayApprovedPublic(s: Stay): boolean {
-    if (s.status === 'draft' || s.publishState === 'DRAFT') return false;
-    if (s.isDelisted) return false;
-    if (s.moderationState && s.moderationState !== 'APPROVED') return false;
-    if (s.moderationStatus && s.moderationStatus !== 'approved') return false;
-    if (s.isApprovedByAdmin === false) return false;
-    if (s.status !== 'live' && s.status !== 'PUBLISHED') return false;
-    return true;
+  // --- Stays & Shared Public Feed Engine ---
+  public isStayApprovedPublic(s: Stay | undefined | null): boolean {
+    return canonicalIsStayApprovedPublic(s);
   }
 
   public checkStayLiveStatus(stayId: string, viewerUser?: User | null) {
@@ -5269,12 +5941,14 @@ class DatabaseStore {
       };
     }
     const reasons: string[] = [];
-    if (raw.isDelisted) reasons.push('Listing is marked delisted.');
-    if (raw.moderationState && raw.moderationState !== 'APPROVED') {
-      reasons.push(`Moderation state is ${raw.moderationState}.`);
-    }
-    if (raw.status !== 'live' && raw.status !== 'PUBLISHED') {
-      reasons.push(`Status is ${raw.status}.`);
+    if (raw.status === 'draft' || raw.publishState === 'DRAFT') {
+      reasons.push('Listing is still a draft.');
+    } else if (!canonicalIsStayApprovedPublic(raw)) {
+      if (raw.moderationState) {
+        reasons.push(`Moderation state is ${raw.moderationState}.`);
+      } else {
+        reasons.push(`Listing status is ${raw.status}.`);
+      }
     }
     let ownerPlanActive = true;
     if (raw.ownerEmail) {
@@ -5282,22 +5956,25 @@ class DatabaseStore {
       if (!ownerUser || ownerUser.role !== 'admin') {
         const plan = this.getHostPlan(raw.ownerEmail);
         ownerPlanActive = plan.status === 'active' && (plan.expiresAt === 0 || plan.expiresAt > Date.now());
-        if (!ownerPlanActive) reasons.push('Host subscription plan is not active.');
       }
     }
-    const feed = this.getStays({ viewerUser: viewerUser || ({ role: 'admin', email: 'admin@airbus.ke', id: 'admin', name: 'Admin', idVerified: true, createdAt: 0 } as User), includeVVVIP: true });
+    const feed = buildPublicFeedIndex(this.data.stays || [], Date.now());
     const feedIndex = feed.findIndex(s => s.id === stayId);
+    if (canonicalIsStayApprovedPublic(raw) && feedIndex < 0) {
+      reasons.push('Approved listing missing from public feed index.');
+    }
     return {
       exists: true,
       id: raw.id,
       title: raw.title,
       status: raw.status,
-      publishState: raw.publishState || (this.isStayApprovedPublic(raw) ? 'PUBLISHED' : 'PENDING_REVIEW'),
+      publishState: raw.publishState || (canonicalIsStayApprovedPublic(raw) ? 'PUBLISHED' : 'PENDING_REVIEW'),
       moderationState: raw.moderationState,
       published_at: raw.published_at || null,
       approved_by: raw.approved_by || raw.reviewed_by || null,
       ownerPlanActive,
       isPlusVVVIP: Boolean(raw.isPlusVVVIP),
+      plusLocked: Boolean(raw.isPlusVVVIP && !this.canViewerSeePlus(viewerUser)),
       collections: this.getListingCollectionIds(raw.id),
       inPublicFeed: feedIndex >= 0,
       feedRank: feedIndex >= 0 ? feedIndex + 1 : null,
@@ -5326,125 +6003,20 @@ class DatabaseStore {
   }): Stay[] {
     this.checkAllExpirations();
 
-    let list = this.data.stays;
     const canSeePlus = Boolean(filter?.includeVVVIP) || this.canViewerSeePlus(filter?.viewerUser);
-    const isAdminPreview = Boolean(filter?.includePendingForAdmin && filter?.viewerUser?.role === 'admin');
-
-    if (!filter?.status) {
-      if (!isAdminPreview) {
-        list = list.filter(s => {
-          if (!this.isStayApprovedPublic(s)) return false;
-          if (s.isPlusVVVIP && !canSeePlus) return false;
-          if (s.ownerEmail) {
-            const ownerUser = this.findUserByEmail(s.ownerEmail);
-            if (!ownerUser || ownerUser.role !== 'admin') {
-              const plan = this.getHostPlan(s.ownerEmail);
-              if (plan.status !== 'active' || (plan.expiresAt > 0 && plan.expiresAt <= Date.now())) return false;
-            }
-          }
-          return true;
-        });
-      }
-    } else {
-      list = list.filter(s => {
-        if (s.status !== filter.status || s.isDelisted) return false;
-        if (!isAdminPreview) {
-          if (!this.isStayApprovedPublic(s)) return false;
-          if (s.isPlusVVVIP && !canSeePlus) return false;
-          if (s.ownerEmail) {
-            const ownerUser = this.findUserByEmail(s.ownerEmail);
-            if (!ownerUser || ownerUser.role !== 'admin') {
-              const plan = this.getHostPlan(s.ownerEmail);
-              if (plan.status !== 'active' || (plan.expiresAt > 0 && plan.expiresAt <= Date.now())) return false;
-            }
-          }
-        }
-        return true;
-      });
-    }
-
-    if (filter) {
-      if (filter.query && filter.query.trim()) {
-        const words = filter.query.toLowerCase().trim().split(/\s+/);
-        list = list.filter(s => {
-          const searchable = `${s.title} ${s.location} ${s.type} ${s.description} ${s.category} ${s.hostName || ''} ${(s.features || []).join(' ')} ${(s.highlights || []).join(' ')}`.toLowerCase();
-          return words.every(w => searchable.includes(w));
-        });
-      }
-
-      if (filter.guests && filter.guests > 1) {
-        list = list.filter(s => s.guests >= filter.guests!);
-      }
-
-      if (filter.beds && filter.beds > 0) {
-        list = list.filter(s => s.beds >= filter.beds!);
-      }
-
-      if (filter.minPrice && filter.minPrice > 0) {
-        list = list.filter(s => s.price >= filter.minPrice!);
-      }
-
-      if (filter.maxPrice && filter.maxPrice > 0) {
-        list = list.filter(s => s.price <= filter.maxPrice!);
-      }
-
-      if (filter.types && filter.types.length > 0) {
-        list = list.filter(s => filter.types!.includes(s.type));
-      }
-
-      if (filter.features && filter.features.length > 0) {
-        list = list.filter(s => filter.features!.every(f => s.features.includes(f)));
-      }
-
-      if (filter.instantBook) {
-        list = list.filter(s => s.instantBook);
-      }
-
-      if (filter.isFeatured) {
-        list = list.filter(s => s.isFeatured);
-      }
-
-      if (filter.category && filter.category !== 'all') {
-        list = list.filter(s => s.category.toLowerCase() === filter.category!.toLowerCase());
-      }
-
-      if (filter.checkIn && filter.checkOut) {
-        const cin = filter.checkIn;
-        const cout = filter.checkOut;
-        list = list.filter(s => {
-          const hasClash = this.data.bookings.some(b =>
-            b.stayId === s.id &&
-            (b.status === 'confirmed' || b.status === 'requested') &&
-            cin < b.checkOut && cout > b.checkIn
-          );
-          if (hasClash) return false;
-
-          if (s.blockedDates && s.blockedDates.length > 0) {
-            const hasBlocked = s.blockedDates.some(block => cin < block.to && cout > block.from);
-            if (hasBlocked) return false;
-          }
-          return true;
-        });
-      }
-    }
-
     const now = Date.now();
-    return list
-      .map(s => this.hydrateStayAudio({ ...s, isVerified: s.isVerified !== false }, filter?.viewerUser))
-      .sort((a, b) => {
-        const aBoostEnd = a.boost_end ?? 0;
-        const bBoostEnd = b.boost_end ?? 0;
-        const aBoosted = Boolean(a.isPromoted && aBoostEnd > now);
-        const bBoosted = Boolean(b.isPromoted && bBoostEnd > now);
-        if (aBoosted && !bBoosted) return -1;
-        if (!aBoosted && bBoosted) return 1;
-        if (aBoosted && bBoosted) {
-          const boostStartDiff = (b.boost_start ?? b.createdAt ?? 0) - (a.boost_start ?? a.createdAt ?? 0);
-          if (boostStartDiff !== 0) return boostStartDiff;
-        }
-        const diff = this.getStayPublishTimestamp(b) - this.getStayPublishTimestamp(a);
-        if (diff !== 0) return diff;
-        return b.id.localeCompare(a.id);
+    const filtered = applyPublicStayFilters(this.data.stays || [], this.data.bookings || [], filter);
+
+    return filtered
+      .slice()
+      .sort((a, b) => compareFeedStays(a, b, now))
+      .map(s => {
+        const hydrated = this.hydrateStayAudio({ ...s, isVerified: s.isVerified !== false }, filter?.viewerUser);
+        return decorateStayVisibilityForViewer(hydrated, {
+          viewerUser: filter?.viewerUser,
+          canSeePlus,
+          includeVVVIP: filter?.includeVVVIP,
+        });
       });
   }
 
@@ -5469,6 +6041,7 @@ class DatabaseStore {
     limit?: number;
     sort?: 'new' | 'featured';
   }): { stays: Stay[]; nextCursor: string | null; hasMore: boolean; totalCount: number } {
+    this.checkAllExpirations();
     const limit = Math.min(50, Math.max(1, Number(filter.limit) || 20));
     const canSeePlus = Boolean(filter.includeVVVIP) || this.canViewerSeePlus(filter.viewerUser);
     const isCacheable =
@@ -5488,12 +6061,12 @@ class DatabaseStore {
       !filter.includePendingForAdmin;
 
     const now = Date.now();
-    const cacheKey = `${canSeePlus ? 'plus' : 'std'}_${filter.sort || 'new'}`;
-    let fullList: Stay[];
+    const cacheKey = `public_${filter.sort || 'new'}`;
+    let sortedRawList: Stay[];
 
     const cachedEntry = this.publicFeedCache.stays;
     const cachedHasExpiredBoost = Boolean(
-      cachedEntry?.data?.some((s: Stay) => s.isPromoted && (s.boost_end ?? s.promotedUntil ?? 0) <= now)
+      cachedEntry?.data?.some((s: Stay) => s.isPromoted && Number(s.boost_end || 0) > 0 && Number(s.boost_end || 0) <= now)
     );
     const cachedHasExpiredAd = Boolean(
       cachedEntry?.data?.some((s: Stay) =>
@@ -5512,42 +6085,33 @@ class DatabaseStore {
       !cachedHasExpiredBoost &&
       !cachedHasExpiredAd
     ) {
-      fullList = cachedEntry.data;
+      sortedRawList = cachedEntry.data;
     } else {
-      fullList = this.getStays(filter);
+      sortedRawList = applyPublicStayFilters(
+        this.data.stays || [],
+        this.data.bookings || [],
+        filter
+      ).sort((a, b) => compareFeedStays(a, b, now));
       if (isCacheable) {
-        this.publicFeedCache.stays = { key: cacheKey, ts: Date.now(), data: fullList };
+        this.publicFeedCache.stays = { key: cacheKey, ts: now, data: sortedRawList };
       }
     }
 
-    let filtered = fullList;
-    if (filter.cursor) {
-      const hasPipe = filter.cursor.includes('|');
-      const [tsStr, rawCursorId] = hasPipe ? filter.cursor.split('|') : ['', filter.cursor];
-      const idx = rawCursorId ? fullList.findIndex(s => s.id === rawCursorId) : -1;
-      if (idx >= 0) {
-        filtered = fullList.slice(idx + 1);
-      } else if (hasPipe) {
-        const cursorTs = Number(tsStr);
-        if (Number.isFinite(cursorTs)) {
-          filtered = fullList.filter(s => {
-            const ts = this.getStayPublishTimestamp(s);
-            return ts < cursorTs || (ts === cursorTs && s.id.localeCompare(rawCursorId) < 0);
-          });
-        }
-      }
-    }
-
-    const page = filtered.slice(0, limit);
-    const hasMore = filtered.length > limit;
-    const last = page[page.length - 1];
-    const nextCursor = hasMore && last ? `${this.getStayPublishTimestamp(last)}|${last.id}` : null;
+    const paged = paginateSortedStays(sortedRawList, filter.cursor, limit, now);
+    const decoratedPage = paged.stays.map(s => {
+      const hydrated = this.hydrateStayAudio({ ...s, isVerified: s.isVerified !== false }, filter.viewerUser);
+      return decorateStayVisibilityForViewer(hydrated, {
+        viewerUser: filter.viewerUser,
+        canSeePlus,
+        includeVVVIP: filter.includeVVVIP,
+      });
+    });
 
     return {
-      stays: page,
-      nextCursor,
-      hasMore,
-      totalCount: fullList.length,
+      stays: decoratedPage,
+      nextCursor: paged.nextCursor,
+      hasMore: paged.hasMore,
+      totalCount: paged.totalCount,
     };
   }
 
@@ -5836,106 +6400,44 @@ class DatabaseStore {
   public getStayById(id: string, viewerUser?: User | null, _bypassVVVIP?: boolean): Stay | undefined {
     const s = this.data.stays.find(stay => stay.id === id);
     if (!s) return undefined;
-    if (s.isPlusVVVIP && !_bypassVVVIP && !this.canViewerSeePlus(viewerUser)) {
-      const isOwner = Boolean(viewerUser?.email && s.ownerEmail?.toLowerCase() === viewerUser.email.toLowerCase());
-      if (!isOwner) return undefined;
+    const hydrated = this.hydrateStayAudio({ ...s, isVerified: s.isVerified !== false }, viewerUser);
+    if (_bypassVVVIP || viewerUser === undefined) {
+      return hydrated;
     }
-    if (s.ownerEmail) {
-      const ownerUser = this.findUserByEmail(s.ownerEmail);
-      const isAdminOwner = Boolean(ownerUser && ownerUser.role === 'admin');
-      const plan = this.getHostPlan(s.ownerEmail);
-      const isExpired = !isAdminOwner && (plan.status !== 'active' || (plan.expiresAt > 0 && plan.expiresAt < Date.now()));
-      return this.hydrateStayAudio(
-        {
-          ...s,
-          isVerified: s.isVerified !== false,
-          ownerSubscriptionExpired: isExpired,
-        },
-        viewerUser
-      );
-    }
-    return this.hydrateStayAudio({ ...s, isVerified: s.isVerified !== false }, viewerUser);
+    const canSeePlus = this.canViewerSeePlus(viewerUser);
+    return decorateStayVisibilityForViewer(hydrated, {
+      viewerUser,
+      canSeePlus,
+    });
   }
 
-  public incrementStayViews(id: string) {
-    const s = this.getStayById(id);
-    if (s) {
-      s.views = (s.views || 0) + 1;
-      this.save();
-    }
-  }
-
-  public toggleLikeStay(id: string, userEmail: string): { likesCount: number; isLiked: boolean } {
-    const s = this.getStayById(id);
-    if (!s) return { likesCount: 0, isLiked: false };
-
-    s.likedByUserEmails = s.likedByUserEmails || [];
-    const idx = s.likedByUserEmails.indexOf(userEmail);
-    let isLiked = false;
-
-    if (idx >= 0) {
-      s.likedByUserEmails.splice(idx, 1);
-      s.likesCount = Math.max(0, (s.likesCount || 0) - 1);
-      isLiked = false;
-    } else {
-      s.likedByUserEmails.push(userEmail);
-      s.likesCount = (s.likesCount || 0) + 1;
-      isLiked = true;
-
-      // Notify host
-      if (s.ownerEmail && s.ownerEmail !== userEmail) {
-        this.createNotification({
-          id: 'notif_' + Date.now(),
-          userEmail: s.ownerEmail,
-          title: 'New Video Like!',
-          message: `${userEmail} liked your video tour for ${s.title}.`,
-          read: false,
-          link: `/#stay-${s.id}`,
-          type: 'system',
-          createdAt: Date.now(),
-        });
+  public incrementStayViews(id: string, viewerId?: string, sessionId?: string, actorUser?: User | null): { recorded: boolean; viewsCount: number; skippedOwner?: boolean } {
+    if (!viewerId && !sessionId) {
+      const stay = this.data.stays.find(st => st.id === id);
+      if (!stay) return { recorded: false, viewsCount: 0 };
+      if (!canonicalIsStayApprovedPublic(stay)) {
+        const err: any = new Error('Listing is not approved or unavailable.');
+        err.status = 403;
+        throw err;
       }
+      if (!this.data.engagementBaselines) this.data.engagementBaselines = {};
+      stay.views = (stay.views || 0) + 1;
+      const vRows = (this.data.targetViews || []).filter(v => v.targetType === 'listing' && v.targetId === stay.id).length;
+      this.data.engagementBaselines[`stayViews:${stay.id}`] = Math.max(0, stay.views - vRows);
+      this.emitEngagementUpdate({ targetType: 'listing', targetId: stay.id, ownerId: stay.ownerEmail, viewsCount: stay.views });
+      this.save();
+      return { recorded: true, viewsCount: stay.views };
     }
+    return this.recordTargetView('listing', id, viewerId, sessionId, actorUser);
+  }
 
-    this.save();
-    return { likesCount: s.likesCount || 0, isLiked };
+  public toggleLikeStay(id: string, userEmail: string, actorUser?: User | null): { likesCount: number; isLiked: boolean } {
+    const res = this.toggleLikeTarget(userEmail, 'listing', id, undefined, actorUser);
+    return { likesCount: res.likesCount, isLiked: res.isLiked };
   }
 
   public toggleFollowHost(hostEmail: string, userEmail: string): { followerCount: number; isFollowing: boolean } {
-    const staysByHost = this.data.stays.filter(s => s.ownerEmail?.toLowerCase() === hostEmail.toLowerCase());
-    let isFollowing = false;
-    let newFollowerCount = 0;
-
-    staysByHost.forEach(s => {
-      s.hostFollowedByUserEmails = s.hostFollowedByUserEmails || [];
-      const idx = s.hostFollowedByUserEmails.indexOf(userEmail);
-      if (idx >= 0) {
-        s.hostFollowedByUserEmails.splice(idx, 1);
-        s.hostFollowerCount = Math.max(0, (s.hostFollowerCount || 1) - 1);
-        isFollowing = false;
-      } else {
-        s.hostFollowedByUserEmails.push(userEmail);
-        s.hostFollowerCount = (s.hostFollowerCount || 0) + 1;
-        isFollowing = true;
-      }
-      newFollowerCount = s.hostFollowerCount || 0;
-    });
-
-    if (isFollowing) {
-      this.createNotification({
-        id: 'notif_' + Date.now(),
-        userEmail: hostEmail,
-        title: 'New Follower!',
-        message: `${userEmail} followed your AirBus host channel.`,
-        read: false,
-        link: '/#owner',
-        type: 'system',
-        createdAt: Date.now(),
-      });
-    }
-
-    this.save();
-    return { followerCount: newFollowerCount, isFollowing };
+    return this.toggleFollowTarget(userEmail, hostEmail);
   }
 
   // --- Video Comments & Nested Replies ---
@@ -6176,11 +6678,16 @@ class DatabaseStore {
     if (refMediaId) {
       this.assertMediaAssetsReady([refMediaId]);
     }
-    const nextUpdates = { ...updates };
+    const preservedCreatedAt = s.createdAt;
+    const { createdAt: _ignoreCreatedAt, id: _ignoreId, ...nextUpdates } = updates as any;
     if (typeof nextUpdates.description === 'string') {
       nextUpdates.description = stripHtmlTags(nextUpdates.description).trim();
     }
     Object.assign(s, nextUpdates);
+    if (Number.isFinite(Number(preservedCreatedAt)) && Number(preservedCreatedAt) > 0) {
+      s.createdAt = preservedCreatedAt;
+    }
+    s.updatedAt = Date.now();
     if (nextUpdates.customAmenitiesByCategory !== undefined || nextUpdates.features !== undefined) {
       const sanitized = this.sanitizeCustomAmenitiesByCategory(
         s.customAmenitiesByCategory,
@@ -6738,6 +7245,8 @@ class DatabaseStore {
         rejectionReason: p.rejectionReason || undefined,
         method: p.method,
         advertId: linkedTx?.advertId || (rawType === 'advert' ? (p.referenceId || p.reference_id) : undefined),
+        relatedAdvertId: linkedTx?.relatedAdvertId || linkedTx?.advertId || (rawType === 'advert' ? (p.referenceId || p.reference_id) : undefined),
+        transactionGroupId: linkedTx?.transactionGroupId,
         listingId: linkedTx?.listingId,
         hostEmail: linkedTx?.hostEmail || p.hostEmail,
         note:
@@ -6754,7 +7263,13 @@ class DatabaseStore {
       .filter(tx => {
         const wId = (tx.walletId || tx.wallet_id || '').toLowerCase().trim();
         if (!viewerIsAdmin && wId !== cleanViewer) return false;
-        if (tx.relatedPaymentId && coveredPaymentIds.has(tx.relatedPaymentId)) return false;
+        const isAdvertSplitTx =
+          tx.type === 'advert_earnings' ||
+          tx.type === 'advert_owner_share' ||
+          tx.type === 'advert_fee';
+        if (tx.relatedPaymentId && coveredPaymentIds.has(tx.relatedPaymentId) && !isAdvertSplitTx) {
+          return false;
+        }
         return true;
       })
       .map(tx => ({
@@ -6770,7 +7285,9 @@ class DatabaseStore {
         mpesaCode: undefined,
         rejectionReason: undefined,
         method: 'wallet' as const,
-        advertId: tx.advertId,
+        advertId: tx.advertId || tx.relatedAdvertId,
+        relatedAdvertId: tx.relatedAdvertId || tx.advertId,
+        transactionGroupId: tx.transactionGroupId,
         listingId: tx.listingId,
         hostEmail: tx.hostEmail,
         note: tx.note,
@@ -8548,32 +9065,147 @@ class DatabaseStore {
     }
   }
 
-  // --- Follows, Likes, and Views (24h de-duplication) ---
-  public toggleFollow(followerId: string, ownerId: string): { isFollowing: boolean; followerCount: number } {
-    const fId = followerId.toLowerCase().trim();
-    const oId = ownerId.toLowerCase().trim();
-    if (!this.data.follows) this.data.follows = [];
+  // --- Unified Engagement: Follows, Likes, and Views (24h de-duplication, unique constraints, reconciliation) ---
+  public resolveOwnerEmail(ownerIdOrEmail: string): string {
+    const raw = String(ownerIdOrEmail || '').trim();
+    if (!raw) return '';
+    const lower = raw.toLowerCase();
+    const byId = (this.data.users || []).find(u => u.id === raw);
+    if (byId) return byId.email.toLowerCase().trim();
+    const byEmail = this.findUserByEmail(lower);
+    if (byEmail) return byEmail.email.toLowerCase().trim();
+    return lower;
+  }
 
-    const idx = this.data.follows.findIndex(f => f.followerId.toLowerCase() === fId && f.ownerId.toLowerCase() === oId);
-    let isFollowing = false;
-    if (idx >= 0) {
-      this.data.follows.splice(idx, 1);
+  private isTargetPublicApproved(targetType: 'listing' | 'short' | 'post' | 'trip_dating', target: any): boolean {
+    if (!target) return false;
+    if (targetType === 'listing') {
+      return canonicalIsStayApprovedPublic(target);
+    }
+    if (targetType === 'trip_dating') {
+      return this.isTripDatingApprovedPublic(target);
+    }
+    const postStatus = String(target.status || '').toLowerCase();
+    if (postStatus !== 'approved' && postStatus !== 'live') return false;
+    const linkedStayId = target.stayId || target.listing_id;
+    if (linkedStayId) {
+      const stay = (this.data.stays || []).find(s => s.id === linkedStayId);
+      if (stay && !canonicalIsStayApprovedPublic(stay)) return false;
+    }
+    return true;
+  }
+
+  private getTargetOwnerEmail(targetType: 'listing' | 'short' | 'post' | 'trip_dating', target: any): string {
+    if (!target) return '';
+    if (targetType === 'trip_dating') {
+      return this.resolveOwnerEmail(target.ownerEmail || target.userId || '');
+    }
+    return this.resolveOwnerEmail(target.ownerEmail || target.host_id || '');
+  }
+
+  private assertViewerCanEngageTarget(
+    targetType: 'listing' | 'short' | 'post' | 'trip_dating',
+    target: any,
+    viewerId?: string,
+    actorUser?: User | null
+  ) {
+    if (!target) {
+      const err: any = new Error('Target item not found.');
+      err.status = 404;
+      throw err;
+    }
+    if (this.isTargetPublicApproved(targetType, target)) return;
+
+    const cleanViewer = String(viewerId || actorUser?.email || '').toLowerCase().trim();
+    const ownerEmail = this.getTargetOwnerEmail(targetType, target);
+    const isAdmin = actorUser?.role === 'admin' || (cleanViewer ? this.findUserByEmail(cleanViewer)?.role === 'admin' : false);
+    const isOwner = Boolean(cleanViewer && ownerEmail && (cleanViewer === ownerEmail || cleanViewer === String(target.userId || '').toLowerCase()));
+    if (!isAdmin && !isOwner) {
+      const err: any = new Error('This item is not yet approved for public interaction.');
+      err.status = 403;
+      throw err;
+    }
+  }
+
+  private getEngagementBaseline(key: string): number {
+    if (!this.data.engagementBaselines) this.data.engagementBaselines = {};
+    return Math.max(0, Math.floor(Number(this.data.engagementBaselines[key] || 0)));
+  }
+
+  public getAuthoritativeFollowerCount(ownerIdOrEmail: string): number {
+    const oId = this.resolveOwnerEmail(ownerIdOrEmail);
+    if (!oId) return 0;
+    if (!this.data.follows) this.data.follows = [];
+    const seen = new Set<string>();
+    for (const f of this.data.follows) {
+      if (f.ownerId.toLowerCase().trim() === oId) {
+        seen.add(f.followerId.toLowerCase().trim());
+      }
+    }
+    return this.getEngagementBaseline(`hostFollows:${oId}`) + seen.size;
+  }
+
+  public toggleFollowTarget(
+    followerId: string,
+    ownerId: string,
+    opts?: { action?: 'follow' | 'unfollow' }
+  ): { isFollowing: boolean; followerCount: number; ownerEmail: string } {
+    const fId = this.resolveOwnerEmail(followerId);
+    const oId = this.resolveOwnerEmail(ownerId);
+    if (!fId) {
+      const err: any = new Error('Please sign in to follow hosts.');
+      err.status = 401;
+      throw err;
+    }
+    if (!oId) {
+      const err: any = new Error('Target host account not found.');
+      err.status = 404;
+      throw err;
+    }
+    if (fId === oId) {
+      const err: any = new Error('You cannot follow your own account.');
+      err.status = 400;
+      throw err;
+    }
+
+    const ownerExists =
+      Boolean(this.findUserByEmail(oId)) ||
+      (this.data.stays || []).some(s => (s.ownerEmail || '').toLowerCase().trim() === oId);
+    if (!ownerExists) {
+      const err: any = new Error('Host account not found.');
+      err.status = 404;
+      throw err;
+    }
+
+    if (!this.data.follows) this.data.follows = [];
+    // Ensure uniqueness across follows rows for this pair
+    const existingMatches = this.data.follows.filter(
+      f => f.followerId.toLowerCase().trim() === fId && f.ownerId.toLowerCase().trim() === oId
+    );
+    const currentlyFollowing = existingMatches.length > 0;
+    const wantFollow = opts?.action === 'follow' ? true : opts?.action === 'unfollow' ? false : !currentlyFollowing;
+
+    let isFollowing = currentlyFollowing;
+    if (!wantFollow && currentlyFollowing) {
+      this.data.follows = this.data.follows.filter(
+        f => !(f.followerId.toLowerCase().trim() === fId && f.ownerId.toLowerCase().trim() === oId)
+      );
       isFollowing = false;
-    } else {
+    } else if (wantFollow && !currentlyFollowing) {
       this.data.follows.push({
-        id: 'fol_' + Date.now(),
+        id: `fol_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
         followerId: fId,
         ownerId: oId,
         createdAt: Date.now(),
       });
       isFollowing = true;
 
-      const follower = this.data.users.find(u => u.email.toLowerCase() === fId);
+      const follower = this.findUserByEmail(fId);
       this.createNotification({
-        id: 'notif_' + Date.now(),
+        id: `notif_fol_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
         userEmail: oId,
-        title: 'New Follower! 🎉',
-        message: `${follower?.name || fId} started following your AirBus stays.`,
+        title: 'New Follower!',
+        message: `${follower?.name || follower?.username || fId} started following your AirBus channel.`,
         read: false,
         link: '/#owner',
         type: 'system',
@@ -8581,79 +9213,380 @@ class DatabaseStore {
       });
     }
 
-    const followerCount = this.data.follows.filter(f => f.ownerId.toLowerCase() === oId).length;
-
-    this.data.stays.forEach(s => {
-      if (s.ownerEmail?.toLowerCase() === oId) {
+    const followerCount = this.getAuthoritativeFollowerCount(oId);
+    for (const s of this.data.stays || []) {
+      if ((s.ownerEmail || '').toLowerCase().trim() === oId) {
         s.hostFollowerCount = followerCount;
+        const arr = (s.hostFollowedByUserEmails || []).map(x => x.toLowerCase().trim()).filter(x => x !== fId);
+        if (isFollowing) arr.push(fId);
+        s.hostFollowedByUserEmails = arr;
       }
-    });
+    }
 
+    this.invalidateFeedCache('stay');
     this.save();
-    return { isFollowing, followerCount };
+    this.emitEngagementUpdate({
+      targetType: 'host',
+      targetId: oId,
+      ownerId: oId,
+      followerCount,
+    });
+    this.emitActivityUpdate('follow_updated', { ownerId: oId, followerId: fId, isFollowing, followerCount });
+    return { isFollowing, followerCount, ownerEmail: oId };
   }
 
-  public toggleListingLike(userId: string, listingId: string): { isLiked: boolean; likesCount: number } {
-    const uId = userId.toLowerCase().trim();
+  public toggleFollow(followerId: string, ownerId: string): { isFollowing: boolean; followerCount: number } {
+    const res = this.toggleFollowTarget(followerId, ownerId);
+    return { isFollowing: res.isFollowing, followerCount: res.followerCount };
+  }
+
+  public getHostFollowers(ownerIdOrEmail: string): {
+    ownerEmail: string;
+    ownerName: string;
+    followerCount: number;
+    followers: Array<{ email: string; name: string; username?: string; avatarUrl?: string; followedAt: number }>;
+  } {
+    const oId = this.resolveOwnerEmail(ownerIdOrEmail);
+    const ownerUser = this.findUserByEmail(oId);
+    if (!this.data.follows) this.data.follows = [];
+    const seen = new Map<string, number>();
+    for (const f of this.data.follows) {
+      if (f.ownerId.toLowerCase().trim() === oId) {
+        const fEmail = f.followerId.toLowerCase().trim();
+        if (!seen.has(fEmail)) {
+          seen.set(fEmail, f.createdAt || Date.now());
+        }
+      }
+    }
+    const followers = Array.from(seen.entries())
+      .map(([email, followedAt]) => {
+        const u = this.findUserByEmail(email);
+        return {
+          email,
+          name: u?.name || u?.username || email.split('@')[0],
+          username: u?.username,
+          avatarUrl: u?.avatarUrl,
+          followedAt,
+        };
+      })
+      .sort((a, b) => b.followedAt - a.followedAt);
+
+    return {
+      ownerEmail: oId,
+      ownerName: ownerUser?.name || ownerUser?.username || oId,
+      followerCount: this.getAuthoritativeFollowerCount(oId),
+      followers,
+    };
+  }
+
+  public getUserFollowing(userIdOrEmail: string): {
+    followerEmail: string;
+    count: number;
+    following: Array<{ email: string; name: string; username?: string; avatarUrl?: string; followedAt: number }>;
+  } {
+    const fId = this.resolveOwnerEmail(userIdOrEmail);
+    if (!this.data.follows) this.data.follows = [];
+    const seen = new Map<string, number>();
+    for (const f of this.data.follows) {
+      if (f.followerId.toLowerCase().trim() === fId) {
+        const oEmail = f.ownerId.toLowerCase().trim();
+        if (!seen.has(oEmail)) {
+          seen.set(oEmail, f.createdAt || Date.now());
+        }
+      }
+    }
+    const following = Array.from(seen.entries())
+      .map(([email, followedAt]) => {
+        const u = this.findUserByEmail(email);
+        return {
+          email,
+          name: u?.name || u?.username || email.split('@')[0],
+          username: u?.username,
+          avatarUrl: u?.avatarUrl,
+          followedAt,
+        };
+      })
+      .sort((a, b) => b.followedAt - a.followedAt);
+
+    return {
+      followerEmail: fId,
+      count: following.length,
+      following,
+    };
+  }
+
+  public toggleLikeTarget(
+    userId: string,
+    targetType: 'listing' | 'short' | 'post' | 'trip_dating',
+    targetId: string,
+    opts?: { action?: 'like' | 'unlike' },
+    actorUser?: User | null
+  ): { isLiked: boolean; likesCount: number } {
+    const uId = this.resolveOwnerEmail(userId);
+    if (!uId) {
+      const err: any = new Error('Authentication required to like items.');
+      err.status = 401;
+      throw err;
+    }
+
+    let target: any;
+    let baselineKey = '';
+    if (targetType === 'listing') {
+      target = (this.data.stays || []).find(s => s.id === targetId);
+      baselineKey = `stayLikes:${targetId}`;
+    } else if (targetType === 'trip_dating') {
+      if (!this.data.tripDatingProfiles) this.data.tripDatingProfiles = SEED_TRIP_DATING_PROFILES;
+      target = this.data.tripDatingProfiles.find(p => p.id === targetId);
+      baselineKey = `profileLikes:${targetId}`;
+    } else {
+      target = (this.data.posts || []).find(p => p.id === targetId);
+      baselineKey = `postLikes:${targetId}`;
+    }
+
+    this.assertViewerCanEngageTarget(targetType, target, uId, actorUser);
+    // Reject liking non-approved items even by owner if strict moderation rules apply; only approved items carry public likes unless owner?
+    // Wait: Part D says: "PENDING / DECLINED items should return 403/404 for non-owners/non-admins" which assertViewerCanEngageTarget checks.
+
+    if (!this.data.targetLikes) this.data.targetLikes = [];
     if (!this.data.listingLikes) this.data.listingLikes = [];
 
-    const stay = this.getStayById(listingId);
-    if (!stay) throw new Error('Stay not found');
+    const canonicalType = targetType === 'post' && target.type === 'short' ? 'short' : targetType;
+    const matchesUserTarget = (l: TargetLikeRecord) =>
+      l.userId.toLowerCase().trim() === uId &&
+      l.targetId === targetId &&
+      (l.targetType === canonicalType || (canonicalType === 'short' && l.targetType === 'post') || (canonicalType === 'post' && l.targetType === 'short'));
 
-    const idx = this.data.listingLikes.findIndex(l => l.userId.toLowerCase() === uId && l.listingId === listingId);
-    let isLiked = false;
-    if (idx >= 0) {
-      this.data.listingLikes.splice(idx, 1);
-      stay.likesCount = Math.max(0, (stay.likesCount || 1) - 1);
+    const currentlyLiked = this.data.targetLikes.some(matchesUserTarget);
+    const wantLike = opts?.action === 'like' ? true : opts?.action === 'unlike' ? false : !currentlyLiked;
+
+    let isLiked = currentlyLiked;
+    if (!wantLike && currentlyLiked) {
+      this.data.targetLikes = this.data.targetLikes.filter(l => !matchesUserTarget(l));
+      if (canonicalType === 'listing') {
+        this.data.listingLikes = this.data.listingLikes.filter(
+          l => !(l.userId.toLowerCase().trim() === uId && l.listingId === targetId)
+        );
+      }
       isLiked = false;
-    } else {
-      this.data.listingLikes.push({
-        id: 'like_' + Date.now(),
+    } else if (wantLike && !currentlyLiked) {
+      const now = Date.now();
+      this.data.targetLikes.push({
+        id: `tlike_${now}_${crypto.randomBytes(2).toString('hex')}`,
         userId: uId,
-        listingId,
-        createdAt: Date.now(),
+        targetType: canonicalType,
+        targetId,
+        createdAt: now,
       });
-      stay.likesCount = (stay.likesCount || 0) + 1;
+      if (canonicalType === 'listing') {
+        this.data.listingLikes.push({
+          id: `like_${now}_${crypto.randomBytes(2).toString('hex')}`,
+          userId: uId,
+          listingId: targetId,
+          createdAt: now,
+        });
+      }
       isLiked = true;
+
+      const ownerEmail = this.getTargetOwnerEmail(targetType, target);
+      if (ownerEmail && ownerEmail !== uId && targetType === 'listing') {
+        this.createNotification({
+          id: `notif_like_${now}_${crypto.randomBytes(2).toString('hex')}`,
+          userEmail: ownerEmail,
+          title: 'New Like on Your Listing',
+          message: `${uId} liked ${target.title || 'your listing'}.`,
+          read: false,
+          link: `/#stay-${target.id}`,
+          type: 'system',
+          createdAt: now,
+        });
+      }
+    }
+
+    // Recompute authoritative count from baseline + unique targetLikes rows
+    const uniqueLikers = new Set<string>();
+    for (const l of this.data.targetLikes) {
+      if (
+        l.targetId === targetId &&
+        (l.targetType === canonicalType || (canonicalType === 'short' && l.targetType === 'post') || (canonicalType === 'post' && l.targetType === 'short'))
+      ) {
+        uniqueLikers.add(l.userId.toLowerCase().trim());
+      }
+    }
+    const likesCount = this.getEngagementBaseline(baselineKey) + uniqueLikers.size;
+
+    const likedArr = (target.likedByUserEmails || []).map((x: string) => x.toLowerCase().trim()).filter((x: string) => x !== uId);
+    if (isLiked) likedArr.push(uId);
+    target.likedByUserEmails = likedArr;
+    if (targetType === 'listing') {
+      target.likesCount = likesCount;
+      this.invalidateFeedCache('stay');
+    } else {
+      target.likes = likesCount;
+      if (targetType === 'trip_dating') this.invalidateFeedCache('trip_dating');
     }
 
     this.save();
-    return { isLiked, likesCount: stay.likesCount };
+    this.emitEngagementUpdate({
+      targetType: canonicalType,
+      targetId,
+      ownerId: this.getTargetOwnerEmail(targetType, target),
+      likesCount,
+    });
+    return { isLiked, likesCount };
   }
 
-  public recordListingView(listingId: string, viewerId?: string, sessionId?: string): { recorded: boolean; viewsCount: number } {
-    const stay = this.getStayById(listingId);
-    if (!stay) throw new Error('Stay not found');
+  public toggleListingLike(userId: string, listingId: string, actorUser?: User | null): { isLiked: boolean; likesCount: number } {
+    return this.toggleLikeTarget(userId, 'listing', listingId, undefined, actorUser);
+  }
 
+  public recordTargetView(
+    targetType: 'listing' | 'short' | 'post' | 'trip_dating',
+    targetId: string,
+    viewerId?: string,
+    sessionId?: string,
+    actorUser?: User | null
+  ): { recorded: boolean; viewsCount: number; skippedOwner?: boolean; deduplicated?: boolean } {
+    let target: any;
+    let baselineKey = '';
+    if (targetType === 'listing') {
+      target = (this.data.stays || []).find(s => s.id === targetId);
+      baselineKey = `stayViews:${targetId}`;
+    } else if (targetType === 'trip_dating') {
+      if (!this.data.tripDatingProfiles) this.data.tripDatingProfiles = SEED_TRIP_DATING_PROFILES;
+      target = this.data.tripDatingProfiles.find(p => p.id === targetId);
+      baselineKey = `profileViews:${targetId}`;
+    } else {
+      target = (this.data.posts || []).find(p => p.id === targetId);
+      baselineKey = `postViews:${targetId}`;
+    }
+
+    this.assertViewerCanEngageTarget(targetType, target, viewerId, actorUser);
+
+    const currentCount = Math.max(0, Number(target.views || 0));
+    const cleanViewerId = viewerId ? this.resolveOwnerEmail(viewerId) : '';
+    const cleanSessionId = String(sessionId || '').trim();
+    const ownerEmail = this.getTargetOwnerEmail(targetType, target);
+
+    // Owner viewing own item must NOT inflate views
+    if (cleanViewerId && ownerEmail && cleanViewerId === ownerEmail) {
+      return { recorded: false, viewsCount: currentCount, skippedOwner: true };
+    }
+
+    if (!cleanViewerId && !cleanSessionId) {
+      return { recorded: false, viewsCount: currentCount };
+    }
+
+    if (!this.data.targetViews) this.data.targetViews = [];
     if (!this.data.listingViews) this.data.listingViews = [];
+    if (!this.data.viewEvents) this.data.viewEvents = [];
 
+    const canonicalType = targetType === 'post' && target.type === 'short' ? 'short' : targetType;
     const now = Date.now();
-    const cleanViewerId = viewerId?.toLowerCase().trim();
-    const cleanSessionId = sessionId?.trim() || '';
+    const WINDOW_MS = 24 * 60 * 60 * 1000;
 
-    // Check unique view per viewer/session per 24 hours
-    const recent = this.data.listingViews.find(v => {
-      if (v.listingId !== listingId) return false;
-      const isSameUser = cleanViewerId && v.viewerId && v.viewerId.toLowerCase() === cleanViewerId;
-      const isSameSession = cleanSessionId && v.sessionId === cleanSessionId;
-      return (isSameUser || isSameSession) && (now - v.createdAt < 864e5);
+    const recent = this.data.targetViews.find(v => {
+      if (v.targetId !== targetId) return false;
+      const sameKind =
+        v.targetType === canonicalType ||
+        (canonicalType === 'short' && v.targetType === 'post') ||
+        (canonicalType === 'post' && v.targetType === 'short');
+      if (!sameKind) return false;
+      if (now - v.createdAt >= WINDOW_MS) return false;
+      const isSameUser = Boolean(cleanViewerId && v.viewerId && v.viewerId.toLowerCase().trim() === cleanViewerId);
+      const isSameSession = Boolean(cleanSessionId && v.sessionId && v.sessionId === cleanSessionId);
+      return isSameUser || isSameSession;
     });
 
     if (recent) {
-      return { recorded: false, viewsCount: stay.views || 0 };
+      // If user later authenticated with the same sessionId, backfill viewerId onto existing record without inflating
+      if (cleanViewerId && !recent.viewerId) {
+        recent.viewerId = cleanViewerId;
+        this.save();
+      }
+      return { recorded: false, viewsCount: currentCount, deduplicated: true };
     }
 
-    this.data.listingViews.push({
-      id: 'vw_' + Date.now() + Math.random().toString(36).substring(2, 5),
-      listingId,
-      viewerId: cleanViewerId,
-      sessionId: cleanSessionId,
+    const viewId = `tv_${now}_${crypto.randomBytes(3).toString('hex')}`;
+    this.data.targetViews.push({
+      id: viewId,
+      targetType: canonicalType,
+      targetId,
+      viewerId: cleanViewerId || undefined,
+      sessionId: cleanSessionId || undefined,
       createdAt: now,
     });
 
-    stay.views = (stay.views || 0) + 1;
+    if (canonicalType === 'listing') {
+      this.data.listingViews.push({
+        id: viewId,
+        listingId: targetId,
+        viewerId: cleanViewerId || undefined,
+        sessionId: cleanSessionId,
+        createdAt: now,
+      });
+    } else if (canonicalType === 'short' || canonicalType === 'post') {
+      this.data.viewEvents.push({
+        postId: targetId,
+        viewer: cleanViewerId || cleanSessionId,
+        timestamp: now,
+      });
+    }
+
+    const viewRowCount = this.data.targetViews.filter(
+      v =>
+        v.targetId === targetId &&
+        (v.targetType === canonicalType || (canonicalType === 'short' && v.targetType === 'post') || (canonicalType === 'post' && v.targetType === 'short'))
+    ).length;
+    const viewsCount = this.getEngagementBaseline(baselineKey) + viewRowCount;
+    target.views = viewsCount;
+
+    if (canonicalType === 'short' || canonicalType === 'post') {
+      const engagement = (((target.likes || 0) * 3 + (target.shares || 0) * 5) / Math.max(1, viewsCount)) * 100;
+      target.viralityScore = Math.min(100, Math.round(Math.min(50, viewsCount / 50) + Math.min(50, engagement * 2)));
+    }
+
+    if (canonicalType === 'listing') this.invalidateFeedCache('stay');
+    if (canonicalType === 'trip_dating') this.invalidateFeedCache('trip_dating');
+
     this.save();
-    return { recorded: true, viewsCount: stay.views };
+    this.emitEngagementUpdate({
+      targetType: canonicalType,
+      targetId,
+      ownerId: ownerEmail,
+      viewsCount,
+    });
+    return { recorded: true, viewsCount };
+  }
+
+  public recordListingView(listingId: string, viewerId?: string, sessionId?: string, actorUser?: User | null): { recorded: boolean; viewsCount: number; skippedOwner?: boolean; deduplicated?: boolean } {
+    return this.recordTargetView('listing', listingId, viewerId, sessionId, actorUser);
+  }
+
+  public isUserLikingTarget(userId: string | undefined, targetType: 'listing' | 'short' | 'post' | 'trip_dating', targetId: string): boolean {
+    if (!userId) return false;
+    const uId = this.resolveOwnerEmail(userId);
+    if (!uId) return false;
+    const inTargetLikes = (this.data.targetLikes || []).some(
+      l =>
+        l.userId.toLowerCase().trim() === uId &&
+        l.targetId === targetId &&
+        (l.targetType === targetType || (targetType === 'short' && l.targetType === 'post') || (targetType === 'post' && l.targetType === 'short'))
+    );
+    if (inTargetLikes) return true;
+    if (targetType === 'listing') {
+      return (this.data.listingLikes || []).some(l => l.userId.toLowerCase().trim() === uId && l.listingId === targetId);
+    }
+    return false;
+  }
+
+  public isUserFollowingOwner(userId: string | undefined, ownerId: string | undefined): boolean {
+    if (!userId || !ownerId) return false;
+    const fId = this.resolveOwnerEmail(userId);
+    const oId = this.resolveOwnerEmail(ownerId);
+    if (!fId || !oId) return false;
+    return (this.data.follows || []).some(
+      f => f.followerId.toLowerCase().trim() === fId && f.ownerId.toLowerCase().trim() === oId
+    );
   }
 
   public getListingStats(listingId: string, viewerId?: string): {
@@ -8663,33 +9596,155 @@ class DatabaseStore {
     isLiked: boolean;
     viewsCount: number;
   } {
-    const stay = this.getStayById(listingId);
+    const stay = (this.data.stays || []).find(s => s.id === listingId);
     if (!stay) {
       return { followerCount: 0, isFollowing: false, likesCount: 0, isLiked: false, viewsCount: 0 };
     }
 
-    const ownerEmail = (stay.ownerEmail || '').toLowerCase();
-    const cleanViewerId = (viewerId || '').toLowerCase().trim();
-
-    if (!this.data.follows) this.data.follows = [];
-    if (!this.data.listingLikes) this.data.listingLikes = [];
-
-    const followerCount = this.data.follows.filter(f => f.ownerId.toLowerCase() === ownerEmail).length;
-    const isFollowing = cleanViewerId
-      ? this.data.follows.some(f => f.followerId.toLowerCase() === cleanViewerId && f.ownerId.toLowerCase() === ownerEmail)
-      : false;
-
-    const likesCount = stay.likesCount || 0;
-    const isLiked = cleanViewerId
-      ? this.data.listingLikes.some(l => l.userId.toLowerCase() === cleanViewerId && l.listingId === listingId)
-      : false;
+    const ownerEmail = this.resolveOwnerEmail(stay.ownerEmail || '');
+    const followerCount = ownerEmail ? this.getAuthoritativeFollowerCount(ownerEmail) : 0;
+    const isFollowing = this.isUserFollowingOwner(viewerId, ownerEmail);
+    const uniqueLikers = new Set(
+      (this.data.targetLikes || [])
+        .filter(l => l.targetType === 'listing' && l.targetId === listingId)
+        .map(l => l.userId.toLowerCase().trim())
+    );
+    const likesCount = Math.max(0, this.getEngagementBaseline(`stayLikes:${listingId}`) + uniqueLikers.size);
+    const isLiked = this.isUserLikingTarget(viewerId, 'listing', listingId);
+    const viewRows = (this.data.targetViews || []).filter(v => v.targetType === 'listing' && v.targetId === listingId).length;
+    const viewsCount = Math.max(0, this.getEngagementBaseline(`stayViews:${listingId}`) + viewRows);
 
     return {
       followerCount,
       isFollowing,
       likesCount,
       isLiked,
-      viewsCount: stay.views || 0,
+      viewsCount,
+    };
+  }
+
+  public reconcileEngagementCounts(opts?: { autoRepair?: boolean; actorEmail?: string }) {
+    const autoRepair = opts?.autoRepair !== false;
+    const actorEmail = opts?.actorEmail || 'system';
+    const mismatches: Array<{
+      targetType: string;
+      targetId: string;
+      field: string;
+      before: number;
+      expected: number;
+    }> = [];
+    let checkedCount = 0;
+
+    if (!this.data.follows) this.data.follows = [];
+    if (!this.data.targetLikes) this.data.targetLikes = [];
+    if (!this.data.targetViews) this.data.targetViews = [];
+
+    for (const s of this.data.stays || []) {
+      checkedCount += 1;
+      const likers = new Set(
+        this.data.targetLikes
+          .filter(l => l.targetType === 'listing' && l.targetId === s.id)
+          .map(l => l.userId.toLowerCase().trim())
+      );
+      const expectedLikes = this.getEngagementBaseline(`stayLikes:${s.id}`) + likers.size;
+      if (Number(s.likesCount || 0) !== expectedLikes) {
+        mismatches.push({ targetType: 'listing', targetId: s.id, field: 'likesCount', before: Number(s.likesCount || 0), expected: expectedLikes });
+        if (autoRepair) s.likesCount = expectedLikes;
+      }
+
+      const vRows = this.data.targetViews.filter(v => v.targetType === 'listing' && v.targetId === s.id).length;
+      const expectedViews = this.getEngagementBaseline(`stayViews:${s.id}`) + vRows;
+      if (Number(s.views || 0) !== expectedViews) {
+        mismatches.push({ targetType: 'listing', targetId: s.id, field: 'views', before: Number(s.views || 0), expected: expectedViews });
+        if (autoRepair) s.views = expectedViews;
+      }
+
+      if (s.ownerEmail) {
+        const expectedFollowers = this.getAuthoritativeFollowerCount(s.ownerEmail);
+        if (Number(s.hostFollowerCount || 0) !== expectedFollowers) {
+          mismatches.push({ targetType: 'listing', targetId: s.id, field: 'hostFollowerCount', before: Number(s.hostFollowerCount || 0), expected: expectedFollowers });
+          if (autoRepair) s.hostFollowerCount = expectedFollowers;
+        }
+      }
+    }
+
+    for (const p of this.data.posts || []) {
+      checkedCount += 1;
+      const likers = new Set(
+        this.data.targetLikes
+          .filter(l => (l.targetType === 'short' || l.targetType === 'post') && l.targetId === p.id)
+          .map(l => l.userId.toLowerCase().trim())
+      );
+      const expectedLikes = this.getEngagementBaseline(`postLikes:${p.id}`) + likers.size;
+      if (Number(p.likes || 0) !== expectedLikes) {
+        mismatches.push({ targetType: p.type === 'short' ? 'short' : 'post', targetId: p.id, field: 'likes', before: Number(p.likes || 0), expected: expectedLikes });
+        if (autoRepair) p.likes = expectedLikes;
+      }
+
+      const vRows = this.data.targetViews.filter(v => (v.targetType === 'short' || v.targetType === 'post') && v.targetId === p.id).length;
+      const expectedViews = this.getEngagementBaseline(`postViews:${p.id}`) + vRows;
+      if (Number(p.views || 0) !== expectedViews) {
+        mismatches.push({ targetType: p.type === 'short' ? 'short' : 'post', targetId: p.id, field: 'views', before: Number(p.views || 0), expected: expectedViews });
+        if (autoRepair) p.views = expectedViews;
+      }
+    }
+
+    for (const pr of this.data.tripDatingProfiles || []) {
+      checkedCount += 1;
+      const likers = new Set(
+        this.data.targetLikes
+          .filter(l => l.targetType === 'trip_dating' && l.targetId === pr.id)
+          .map(l => l.userId.toLowerCase().trim())
+      );
+      const expectedLikes = this.getEngagementBaseline(`profileLikes:${pr.id}`) + likers.size;
+      if (Number(pr.likes || 0) !== expectedLikes) {
+        mismatches.push({ targetType: 'trip_dating', targetId: pr.id, field: 'likes', before: Number(pr.likes || 0), expected: expectedLikes });
+        if (autoRepair) pr.likes = expectedLikes;
+      }
+
+      const vRows = this.data.targetViews.filter(v => v.targetType === 'trip_dating' && v.targetId === pr.id).length;
+      const expectedViews = this.getEngagementBaseline(`profileViews:${pr.id}`) + vRows;
+      if (Number(pr.views || 0) !== expectedViews) {
+        mismatches.push({ targetType: 'trip_dating', targetId: pr.id, field: 'views', before: Number(pr.views || 0), expected: expectedViews });
+        if (autoRepair) pr.views = expectedViews;
+      }
+    }
+
+    const repairedCount = autoRepair ? mismatches.length : 0;
+    if (repairedCount > 0) {
+      this.invalidateFeedCache();
+      this.createAuditLog({
+        id: `aud_eng_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        action: 'engagement_reconciliation_repair',
+        actorEmail,
+        details: `Reconciled and repaired ${repairedCount} engagement counter mismatch(es) across ${checkedCount} item(s).`,
+        createdAt: Date.now(),
+      });
+      this.save();
+      for (const m of mismatches) {
+        this.emitEngagementUpdate({
+          targetType: m.targetType as any,
+          targetId: m.targetId,
+          ...(m.field === 'likesCount' || m.field === 'likes' ? { likesCount: m.expected } : {}),
+          ...(m.field === 'views' ? { viewsCount: m.expected } : {}),
+          ...(m.field === 'hostFollowerCount' ? { followerCount: m.expected } : {}),
+        });
+      }
+    }
+
+    logger.info('engagement_reconciled', {
+      checkedCount,
+      mismatchCount: mismatches.length,
+      repairedCount,
+      actorEmail,
+    });
+
+    return {
+      checkedCount,
+      mismatchCount: mismatches.length,
+      repairedCount,
+      mismatches,
+      timestamp: Date.now(),
     };
   }
 
@@ -9374,11 +10429,11 @@ class DatabaseStore {
       }
 
       this.data.stays.forEach(s => {
-        if (s.ownerEmail?.toLowerCase() === cleanEmail) {
-          if (s.status === 'expired' || s.status === 'delisted' || s.isDelisted) {
-            s.status = 'live';
-            s.isDelisted = false;
-          }
+        if (s.ownerEmail?.toLowerCase() === cleanEmail && canonicalIsStayApprovedPublic(s)) {
+          s.status = 'live';
+          s.publishState = 'PUBLISHED';
+          s.isDelisted = false;
+          s.ownerSubscriptionExpired = false;
         }
       });
 
@@ -9536,29 +10591,20 @@ class DatabaseStore {
     return post;
   }
 
-  public recordViewEvent(postId: string, viewer: string): boolean {
-    if (!this.data.viewEvents) this.data.viewEvents = [];
-    const now = Date.now();
-
-    // 30-second rate limit per viewer
-    const recent = this.data.viewEvents.find(
-      v => v.postId === postId && v.viewer === viewer && now - v.timestamp < 30000
-    );
-    if (recent) return false;
-
-    this.data.viewEvents.push({ postId, viewer, timestamp: now });
-
-    // Increment post views
+  public recordViewEvent(postId: string, viewer: string, sessionId?: string, actorUser?: User | null): boolean {
     const post = this.data.posts?.find(p => p.id === postId);
-    if (post) {
-      post.views = (post.views || 0) + 1;
-      // Recalculate virality score (0-100)
-      const engagement = ((post.likes * 3 + post.shares * 5) / Math.max(1, post.views)) * 100;
-      post.viralityScore = Math.min(100, Math.round(Math.min(50, post.views / 50) + Math.min(50, engagement * 2)));
-    }
-
-    this.save();
-    return true;
+    if (!post) return false;
+    const tType = post.type === 'short' ? 'short' : 'post';
+    const vClean = String(viewer || '').trim();
+    const isEmail = vClean.includes('@');
+    const res = this.recordTargetView(
+      tType,
+      postId,
+      actorUser?.email || (isEmail ? vClean : undefined),
+      sessionId || (!isEmail ? vClean : undefined),
+      actorUser
+    );
+    return res.recorded;
   }
 
   // --- Adverts (Optional, Paid Upon Admin Approval, Strict Non-Auto-Extending Duration) ---
@@ -9773,13 +10819,71 @@ class DatabaseStore {
     tag?: string;
     days: number;
     extensionOfAdId?: string;
-  }): { ad: AdRequest; walletBalance: number } {
+    idempotencyKey?: string;
+    simulateMidTxFailure?: boolean;
+  }): {
+    ad: AdRequest;
+    walletBalance: number;
+    ownerWalletBalance: number;
+    adminWalletBalance: number;
+    split: { fee: number; ownerShare: number; adminShare: number; ownerPercent: number; adminPercent: number };
+  } {
     const cleanEmail = req.advertiserEmail.toLowerCase().trim();
     const actor = this.findUserByEmail(cleanEmail);
     if (!actor) throw new Error('User account not found.');
+    if (actor.isSuspended) {
+      const err: any = new Error('Your account is suspended and cannot submit paid adverts.');
+      err.status = 403;
+      throw err;
+    }
 
-    const stay = this.getStayById(req.stayId, actor);
-    if (!stay) throw new Error('Selected listing was not found.');
+    // Idempotency guard against duplicate rapid clicks / retries
+    const cleanIdem = req.idempotencyKey ? String(req.idempotencyKey).trim() : '';
+    if (cleanIdem) {
+      const existing = (this.data.adRequests || []).find(
+        a => a.idempotencyKey === cleanIdem && (a.advertiserEmail || '').toLowerCase().trim() === cleanEmail
+      );
+      if (existing) {
+        const fee = existing.fee ?? existing.totalAmount;
+        const split = splitAdvertFee(fee);
+        const ownerEmail = (existing.ownerId || '').toLowerCase().trim();
+        return {
+          ad: existing,
+          walletBalance: this.getWalletBalance(cleanEmail),
+          ownerWalletBalance: ownerEmail ? this.getWalletBalance(ownerEmail) : 0,
+          adminWalletBalance: this.getWalletBalance(MPESA_CONFIG.ADMIN_WALLET_ID),
+          split: {
+            fee,
+            ownerShare: existing.ownerShare ?? split.ownerShare,
+            adminShare: existing.adminShare ?? split.adminShare,
+            ownerPercent: OWNER_SHARE_PERCENT,
+            adminPercent: ADMIN_SHARE_PERCENT,
+          },
+        };
+      }
+    }
+
+    // Validate carrying listing strictly on server (reject missing, PENDING, or DECLINED listings)
+    const stay = (this.data.stays || []).find(s => s.id === req.stayId);
+    if (!stay) {
+      const err: any = new Error('Selected carrying listing was not found.');
+      err.status = 404;
+      throw err;
+    }
+    if (!canonicalIsStayApprovedPublic(stay)) {
+      const err: any = new Error('Selected listing must be approved and live before it can carry paid adverts.');
+      err.status = 403;
+      throw err;
+    }
+
+    // Resolve carrying listing owner strictly from verified DB record (never trust client ownerId)
+    const ownerEmail = (stay.ownerEmail || '').toLowerCase().trim();
+    const listingOwner = ownerEmail ? this.findUserByEmail(ownerEmail) : undefined;
+    if (!listingOwner || listingOwner.isSuspended) {
+      const err: any = new Error('Listing owner account is unavailable or suspended; advert payment blocked before charging.');
+      err.status = 403;
+      throw err;
+    }
 
     const settings = this.getSettings();
     const cleanDays = Math.floor(Number(req.days));
@@ -9792,10 +10896,8 @@ class DatabaseStore {
     }
 
     const ratePerDay = Math.floor(settings.adPricePerDay || 100);
-    const totalAmount = cleanDays * ratePerDay;
-    if (!Number.isInteger(totalAmount) || totalAmount <= 0) {
-      throw new Error('Invalid advert billing amount.');
-    }
+    const fee = calculateAdvertFee(cleanDays, ratePerDay);
+    const { ownerShare, adminShare } = splitAdvertFee(fee);
 
     const activeAds = this.getActiveAdsForStay(stay.id);
     const maxSlots = Math.min(5, Math.max(1, Number(settings.maxAdSlotsPerPost || 5)));
@@ -9806,31 +10908,51 @@ class DatabaseStore {
     return this.runAtomicWalletTransaction(() => {
       const payerWallet = this.ensureWallet(cleanEmail);
       const available = Math.floor(payerWallet.balance - (payerWallet.holdBalance || 0));
-      if (available < totalAmount) {
-        const shortfall = totalAmount - available;
-        throw new Error(
-          `Insufficient wallet balance. Required: KES ${totalAmount.toLocaleString()}, Available: KES ${available.toLocaleString()} (Shortfall: KES ${shortfall.toLocaleString()}).`
+      if (available < fee) {
+        const shortfall = fee - available;
+        const err: any = new Error(
+          `Insufficient wallet balance. Required: KES ${fee.toLocaleString()}, Available: KES ${available.toLocaleString()} (Shortfall: KES ${shortfall.toLocaleString()}). Deposit via M-Pesa first.`
         );
+        err.status = 400;
+        err.code = 'INSUFFICIENT_BALANCE';
+        err.required = fee;
+        err.available = available;
+        err.shortfall = shortfall;
+        throw err;
       }
 
       const now = Date.now();
       const endAt = now + cleanDays * 864e5;
       const adId = 'ad_' + now + '_' + crypto.randomBytes(2).toString('hex');
       const paymentId = 'pay_ad_' + now + '_' + crypto.randomBytes(2).toString('hex');
+      const txGroupId = 'adgrp_' + now + '_' + crypto.randomBytes(3).toString('hex');
       const uniquePaymentCode = `ADV_${adId.slice(-6).toUpperCase()}_${paymentId.slice(-4).toUpperCase()}`;
 
-      // Debit advertiser wallet atomically
-      payerWallet.balance = Math.floor(payerWallet.balance) - totalAmount;
-      payerWallet.lifetimeSpent = (payerWallet.lifetimeSpent || 0) + totalAmount;
+      // 1) Debit advertiser wallet atomically by full fee
+      payerWallet.balance = Math.floor(payerWallet.balance) - fee;
+      payerWallet.lifetimeSpent = (payerWallet.lifetimeSpent || 0) + fee;
       payerWallet.updatedAt = now;
       this.data.wallets[cleanEmail] = payerWallet.balance;
 
-      // Credit Admin wallet atomically as income
+      // Test-only simulated failure hook AFTER partial mutation to prove atomic rollback
+      if (req.simulateMidTxFailure) {
+        throw new Error('Simulated mid-transaction failure for atomic rollback verification.');
+      }
+
+      // 2) Credit Admin wallet atomically by 50% adminShare (gets odd shilling if fee is odd)
       const adminWallet = this.ensureWallet(MPESA_CONFIG.ADMIN_WALLET_ID);
-      adminWallet.balance = Math.floor(adminWallet.balance) + totalAmount;
-      adminWallet.lifetimeEarnings = (adminWallet.lifetimeEarnings || 0) + totalAmount;
+      adminWallet.balance = Math.floor(adminWallet.balance) + adminShare;
+      adminWallet.lifetimeEarnings = (adminWallet.lifetimeEarnings || 0) + adminShare;
       adminWallet.updatedAt = now;
       this.data.wallets[MPESA_CONFIG.ADMIN_WALLET_ID] = adminWallet.balance;
+
+      // 3) Credit carrying listing owner wallet atomically by 50% ownerShare
+      // (Re-fetch ownerWallet so if advertiser === listingOwner, balance accumulates net -fee + ownerShare cleanly)
+      const ownerWallet = this.ensureWallet(ownerEmail);
+      ownerWallet.balance = Math.floor(ownerWallet.balance) + ownerShare;
+      ownerWallet.lifetimeEarnings = (ownerWallet.lifetimeEarnings || 0) + ownerShare;
+      ownerWallet.updatedAt = now;
+      this.data.wallets[ownerEmail] = ownerWallet.balance;
 
       const resolvedImage =
         stripHtmlTags(String(req.imageUrl || '')).trim() ||
@@ -9845,17 +10967,21 @@ class DatabaseStore {
         walletId: cleanEmail,
         wallet_id: cleanEmail,
         direction: 'debit',
-        amount: totalAmount,
-        amountSc: totalAmount,
-        amount_sc: totalAmount,
+        amount: fee,
+        amountSc: fee,
+        amount_sc: fee,
         type: 'advert_expense',
         reference: adId,
         relatedPaymentId: paymentId,
         related_payment_id: paymentId,
+        transactionGroupId: txGroupId,
+        transaction_group_id: txGroupId,
         advertId: adId,
+        relatedAdvertId: adId,
         listingId: stay.id,
+        carrierListingId: stay.id,
         hostEmail: cleanEmail,
-        note: `Advert Payment: "${cleanTitle}" on "${stay.title}" (${cleanDays} days)`,
+        note: `Advert fee: "${cleanTitle}" on "${stay.title}" (${cleanDays} days)`,
         createdAt: now,
         created_at: now,
       };
@@ -9865,17 +10991,45 @@ class DatabaseStore {
         walletId: MPESA_CONFIG.ADMIN_WALLET_ID,
         wallet_id: MPESA_CONFIG.ADMIN_WALLET_ID,
         direction: 'credit',
-        amount: totalAmount,
-        amountSc: totalAmount,
-        amount_sc: totalAmount,
+        amount: adminShare,
+        amountSc: adminShare,
+        amount_sc: adminShare,
         type: 'advert_fee',
         reference: adId,
         relatedPaymentId: paymentId,
         related_payment_id: paymentId,
+        transactionGroupId: txGroupId,
+        transaction_group_id: txGroupId,
         advertId: adId,
+        relatedAdvertId: adId,
         listingId: stay.id,
+        carrierListingId: stay.id,
         hostEmail: cleanEmail,
-        note: `Advert fee: "${cleanTitle}" (${cleanDays} days) from ${cleanEmail}`,
+        note: `Advert fee (${ADMIN_SHARE_PERCENT}% admin share): "${cleanTitle}" on "${stay.title}" from ${cleanEmail}`,
+        createdAt: now,
+        created_at: now,
+      };
+
+      const ownerTx: WalletTransaction = {
+        id: 'wtx_' + now + '_ocr_' + crypto.randomBytes(2).toString('hex'),
+        walletId: ownerEmail,
+        wallet_id: ownerEmail,
+        direction: 'credit',
+        amount: ownerShare,
+        amountSc: ownerShare,
+        amount_sc: ownerShare,
+        type: 'advert_earnings',
+        reference: adId,
+        relatedPaymentId: paymentId,
+        related_payment_id: paymentId,
+        transactionGroupId: txGroupId,
+        transaction_group_id: txGroupId,
+        advertId: adId,
+        relatedAdvertId: adId,
+        listingId: stay.id,
+        carrierListingId: stay.id,
+        hostEmail: ownerEmail,
+        note: `Advert earnings (${OWNER_SHARE_PERCENT}%): "${cleanTitle}" carried on "${stay.title}"`,
         createdAt: now,
         created_at: now,
       };
@@ -9890,12 +11044,12 @@ class DatabaseStore {
         type: 'advert',
         kind: 'advert',
         method: 'wallet',
-        amountSc: totalAmount,
-        amount_sc: totalAmount,
-        amountKes: totalAmount,
-        amount_kes: totalAmount,
-        amount: totalAmount,
-        approvedAmount: totalAmount,
+        amountSc: fee,
+        amount_sc: fee,
+        amountKes: fee,
+        amount_kes: fee,
+        amount: fee,
+        approvedAmount: fee,
         walletPurpose: 'ADVERTISING',
         approvedBy: 'wallet_instant',
         approved_by: 'wallet_instant',
@@ -9919,26 +11073,50 @@ class DatabaseStore {
       if (!this.data.payments) this.data.payments = [];
       this.data.payments.unshift(paymentRecord);
       if (!this.data.walletTransactions) this.data.walletTransactions = [];
-      this.data.walletTransactions.unshift(payerTx, adminTx);
+      this.data.walletTransactions.unshift(payerTx, adminTx, ownerTx);
 
       const fiscalYear = getEATParts(now).year;
       if (!this.data.ledgerEntries) this.data.ledgerEntries = [];
-      this.data.ledgerEntries.unshift({
-        id: 'ledg_' + now + '_' + crypto.randomBytes(2).toString('hex'),
-        fromWallet: cleanEmail,
-        toWallet: MPESA_CONFIG.ADMIN_WALLET_ID,
-        amount: totalAmount,
-        type: 'ad_fee',
-        referenceId: adId,
-        paymentCode: uniquePaymentCode,
-        purpose: 'ADVERTISING',
-        fiscalYear,
-        depositorName: actor.name || actor.username || cleanEmail,
-        depositorRole: actor.role || 'guest',
-        approvingAdmin: 'wallet_instant',
-        description: `Advert fee for "${cleanTitle}" (${cleanDays} days) on listing ${stay.title} (${stay.id})`,
-        createdAt: now,
-      });
+      this.data.ledgerEntries.unshift(
+        {
+          id: 'ledg_' + now + '_adm_' + crypto.randomBytes(2).toString('hex'),
+          fromWallet: cleanEmail,
+          toWallet: MPESA_CONFIG.ADMIN_WALLET_ID,
+          amount: adminShare,
+          type: 'ad_fee',
+          referenceId: adId,
+          transactionGroupId: txGroupId,
+          carrierListingId: stay.id,
+          relatedAdvertId: adId,
+          paymentCode: uniquePaymentCode,
+          purpose: 'ADVERTISING',
+          fiscalYear,
+          depositorName: actor.name || actor.username || cleanEmail,
+          depositorRole: actor.role || 'guest',
+          approvingAdmin: 'wallet_instant',
+          description: `Advert fee (${ADMIN_SHARE_PERCENT}% admin share) for "${cleanTitle}" (${cleanDays} days) on "${stay.title}"`,
+          createdAt: now,
+        },
+        {
+          id: 'ledg_' + now + '_own_' + crypto.randomBytes(2).toString('hex'),
+          fromWallet: cleanEmail,
+          toWallet: ownerEmail,
+          amount: ownerShare,
+          type: 'ad_revenue',
+          referenceId: adId,
+          transactionGroupId: txGroupId,
+          carrierListingId: stay.id,
+          relatedAdvertId: adId,
+          paymentCode: uniquePaymentCode,
+          purpose: 'ADVERTISING',
+          fiscalYear,
+          depositorName: actor.name || actor.username || cleanEmail,
+          depositorRole: actor.role || 'guest',
+          approvingAdmin: 'wallet_instant',
+          description: `Advert earnings (${OWNER_SHARE_PERCENT}% listing owner share) for "${cleanTitle}" on "${stay.title}"`,
+          createdAt: now,
+        }
+      );
 
       this.recordAdminWalletEntry({
         id: 'awe_' + paymentId,
@@ -9949,11 +11127,11 @@ class DatabaseStore {
         timestampUtc: now,
         fiscalYear,
         paymentCode: uniquePaymentCode,
-        amount: totalAmount,
+        amount: adminShare,
         purpose: 'ADVERTISING',
-        subPurpose: 'Advert fee',
+        subPurpose: `Advert fee (${ADMIN_SHARE_PERCENT}% admin share)`,
         approvingAdmin: 'wallet_instant',
-        description: `Advert fee · "${cleanTitle}" (${cleanDays} days) on "${stay.title}" by ${cleanEmail}`,
+        description: `Advert fee (${ADMIN_SHARE_PERCENT}% admin share) · "${cleanTitle}" (${cleanDays} days) on "${stay.title}" (KES ${adminShare} of KES ${fee}; Owner KES ${ownerShare} to ${ownerEmail})`,
         relatedPaymentId: paymentId,
       });
 
@@ -9963,6 +11141,8 @@ class DatabaseStore {
         hostEmail: cleanEmail,
         stayId: stay.id,
         listingId: stay.id,
+        carrier_listing_id: stay.id,
+        ownerId: ownerEmail,
         title: cleanTitle,
         description: stripHtmlTags(String(req.description || '')).trim(),
         imageUrl: resolvedImage,
@@ -9970,11 +11150,14 @@ class DatabaseStore {
         contactPhone: req.contactPhone ? stripHtmlTags(req.contactPhone).trim() : actor.phone,
         tag: stripHtmlTags(String(req.tag || '')).trim() || 'Sponsored',
         days: cleanDays,
-        totalAmount,
-        platformFee: totalAmount,
-        hostNet: 0,
-        amount_paid: totalAmount,
-        amountPaid: totalAmount,
+        totalAmount: fee,
+        fee,
+        platformFee: adminShare,
+        adminShare,
+        hostNet: ownerShare,
+        ownerShare,
+        amount_paid: fee,
+        amountPaid: fee,
         status: 'active',
         views: 0,
         clicks: 0,
@@ -9985,8 +11168,11 @@ class DatabaseStore {
         approvedBy: 'wallet_instant',
         approvedAt: now,
         approvedPaymentId: paymentId,
+        transaction_group_id: txGroupId,
         hostTxId: payerTx.id,
         adminTxId: adminTx.id,
+        ownerTxId: ownerTx.id,
+        idempotencyKey: cleanIdem || undefined,
         extensionOfAdId: req.extensionOfAdId,
         createdAt: now,
       };
@@ -9998,7 +11184,7 @@ class DatabaseStore {
         id: 'aud_' + now + '_' + crypto.randomBytes(2).toString('hex'),
         action: 'ad_paid_and_activated',
         actorEmail: cleanEmail,
-        details: `Paid and activated advert #${adId} ("${cleanTitle}", ${cleanDays} days) strictly for listing "${stay.title}" (${stay.id}). Debited ${cleanEmail} KES ${totalAmount} and credited Admin Wallet Advert fee KES ${totalAmount}.`,
+        details: `Paid and activated advert #${adId} ("${cleanTitle}", ${cleanDays} days) on carrying listing "${stay.title}" (${stay.id}). Fee KES ${fee} split 50/50 -> Admin KES ${adminShare}, Owner (${ownerEmail}) KES ${ownerShare}.`,
         createdAt: now,
       });
 
@@ -10010,35 +11196,92 @@ class DatabaseStore {
       this.createNotification({
         id: 'notif_adlive_' + now + '_' + crypto.randomBytes(2).toString('hex'),
         userEmail: cleanEmail,
-        title: 'Advert Active on Listing & Shorts',
-        message: `Your advert "${adRequest.title}" is now live on the footer of "${stay.title}" and its related Shorts until ${endLabel}. KES ${totalAmount.toLocaleString()} was deducted from your wallet.`,
+        title: 'Advert fee — Active on Listing & Shorts',
+        message: `Your advert "${adRequest.title}" is now live on "${stay.title}" until ${endLabel}. Advert fee: KES ${fee.toLocaleString()} (KES ${ownerShare.toLocaleString()} to listing owner, KES ${adminShare.toLocaleString()} to Admin).`,
         read: false,
         link: `/#stay-${stay.id}`,
         type: 'payment',
         createdAt: now,
       });
 
+      this.createNotification({
+        id: 'notif_adown_' + now + '_' + crypto.randomBytes(2).toString('hex'),
+        userEmail: ownerEmail,
+        title: `Your listing earned Ksh ${ownerShare.toLocaleString()} from an advert.`,
+        message: `Your listing "${stay.title}" is carrying "${adRequest.title}". Your listing earned Ksh ${ownerShare.toLocaleString()} from an advert (${OWNER_SHARE_PERCENT}% of KES ${fee.toLocaleString()}).`,
+        read: false,
+        link: `/#owner`,
+        type: 'payment',
+        createdAt: now,
+      });
+
+      this.createNotification({
+        id: 'notif_adadm_rev_' + now + '_' + crypto.randomBytes(2).toString('hex'),
+        userEmail: MPESA_CONFIG.ADMIN_WALLET_ID,
+        title: 'Advert fee (50% admin share)',
+        message: `KES ${adminShare.toLocaleString()} credited from advert "${adRequest.title}" on "${stay.title}" (50% of KES ${fee.toLocaleString()}).`,
+        read: false,
+        link: `/admin/finance`,
+        type: 'payment',
+        createdAt: now,
+      });
+
       this.invalidateFeedCache('stay');
       this.save();
+
       this.emitWalletUpdate(cleanEmail, {
         eventType: 'advert_paid',
         paymentId,
-        approvedAmount: totalAmount,
+        approvedAmount: fee,
       });
+      if (ownerEmail !== cleanEmail) {
+        this.emitWalletUpdate(ownerEmail, {
+          eventType: 'advert_earnings_received',
+          paymentId,
+          approvedAmount: ownerShare,
+        });
+      }
       this.emitWalletUpdate(MPESA_CONFIG.ADMIN_WALLET_ID, {
         eventType: 'advert_fee_received',
         paymentId,
-        approvedAmount: totalAmount,
+        approvedAmount: adminShare,
       });
       this.emitActivityUpdate('advert_activated', {
         adId: adRequest.id,
         stayId: adRequest.stayId,
-        hostEmail: cleanEmail,
-        totalAmount,
+        carrierListingId: stay.id,
+        advertiserEmail: cleanEmail,
+        ownerEmail,
+        totalAmount: fee,
+        adminShare,
+        ownerShare,
         walletBalance: payerWallet.balance,
       });
 
-      return { ad: adRequest, walletBalance: payerWallet.balance };
+      logger.info('advert_fee_split_completed', {
+        adId,
+        txGroupId,
+        carrierListingId: stay.id,
+        advertiserEmail: cleanEmail,
+        ownerEmail,
+        fee,
+        adminShare,
+        ownerShare,
+      });
+
+      return {
+        ad: adRequest,
+        walletBalance: payerWallet.balance,
+        ownerWalletBalance: ownerWallet.balance,
+        adminWalletBalance: adminWallet.balance,
+        split: {
+          fee,
+          ownerShare,
+          adminShare,
+          ownerPercent: OWNER_SHARE_PERCENT,
+          adminPercent: ADMIN_SHARE_PERCENT,
+        },
+      };
     });
   }
 
@@ -10047,7 +11290,6 @@ class DatabaseStore {
     const ad = this.data.adRequests.find(a => a.id === id);
     if (!ad) return null;
 
-    // Idempotency guard: already approved/active returns existing without double-charging
     if ((ad.status === 'active' || ad.status === 'approved') && ad.approvedPaymentId) {
       return ad;
     }
@@ -10055,63 +11297,83 @@ class DatabaseStore {
       throw new Error(`Advert cannot be approved because its current status is "${ad.status}".`);
     }
 
-    const stay = this.getStayById(ad.stayId || ad.listingId || '');
-    if (stay) {
-      const maxSlots = Math.min(5, Math.max(1, Number(this.getSettings().maxAdSlotsPerPost || 5)));
-      if (this.getActiveAdsForStay(stay.id).length >= maxSlots) {
-        throw new Error(`All ${maxSlots} advert slots on this listing are currently occupied (maximum ${maxSlots} adverts per card).`);
-      }
-    }
-    const hostEmail = (ad.hostEmail || ad.advertiserEmail).toLowerCase().trim();
-    const payer = this.findUserByEmail(hostEmail);
-    const totalAmount = Math.floor(Number(ad.totalAmount || 0));
-    if (!Number.isInteger(totalAmount) || totalAmount <= 0) {
-      throw new Error('Invalid advert billing amount.');
+    const stayId = ad.carrier_listing_id || ad.stayId || ad.listingId || '';
+    const stay = (this.data.stays || []).find(s => s.id === stayId);
+    if (!stay || !canonicalIsStayApprovedPublic(stay)) {
+      throw new Error('Carrying listing must be live and approved before this advert can be approved.');
     }
 
+    const ownerEmail = (stay.ownerEmail || '').toLowerCase().trim();
+    const listingOwner = ownerEmail ? this.findUserByEmail(ownerEmail) : undefined;
+    if (!listingOwner || listingOwner.isSuspended) {
+      throw new Error('Listing owner account is unavailable or suspended; advert cannot be approved.');
+    }
+
+    const maxSlots = Math.min(5, Math.max(1, Number(this.getSettings().maxAdSlotsPerPost || 5)));
+    if (this.getActiveAdsForStay(stay.id).length >= maxSlots) {
+      throw new Error(`All ${maxSlots} advert slots on this listing are currently occupied (maximum ${maxSlots} adverts per card).`);
+    }
+
+    const advertiserEmail = (ad.advertiserEmail || ad.hostEmail || '').toLowerCase().trim();
+    const payer = this.findUserByEmail(advertiserEmail);
+    const fee = Math.floor(Number(ad.fee ?? ad.totalAmount ?? 0));
+    if (!Number.isInteger(fee) || fee <= 0) {
+      throw new Error('Invalid advert billing amount.');
+    }
+    const { ownerShare, adminShare } = splitAdvertFee(fee);
+
     return this.runAtomicWalletTransaction(() => {
-      const hostWallet = this.ensureWallet(hostEmail);
-      const available = Math.floor(hostWallet.balance - (hostWallet.holdBalance || 0));
-      if (available < totalAmount) {
-        const shortfall = totalAmount - available;
+      const payerWallet = this.ensureWallet(advertiserEmail);
+      const available = Math.floor(payerWallet.balance - (payerWallet.holdBalance || 0));
+      if (available < fee) {
+        const shortfall = fee - available;
         throw new Error(
-          `Insufficient host wallet balance to approve advert "${ad.title}". Available: KES ${available.toLocaleString()}, Required: KES ${totalAmount.toLocaleString()} (Shortfall: KES ${shortfall.toLocaleString()}).`
+          `Insufficient wallet balance to approve advert "${ad.title}". Available: KES ${available.toLocaleString()}, Required: KES ${fee.toLocaleString()} (Shortfall: KES ${shortfall.toLocaleString()}).`
         );
       }
 
       const now = Date.now();
       const paymentId = 'pay_ad_' + now + '_' + crypto.randomBytes(2).toString('hex');
+      const txGroupId = 'adgrp_' + now + '_' + crypto.randomBytes(3).toString('hex');
       const uniquePaymentCode = `ADV_${ad.id.slice(-6).toUpperCase()}_${paymentId.slice(-4).toUpperCase()}`;
 
-      // Debit Host wallet atomically
-      hostWallet.balance = Math.floor(hostWallet.balance) - totalAmount;
-      hostWallet.lifetimeSpent = (hostWallet.lifetimeSpent || 0) + totalAmount;
-      hostWallet.updatedAt = now;
-      this.data.wallets[hostEmail] = hostWallet.balance;
+      payerWallet.balance = Math.floor(payerWallet.balance) - fee;
+      payerWallet.lifetimeSpent = (payerWallet.lifetimeSpent || 0) + fee;
+      payerWallet.updatedAt = now;
+      this.data.wallets[advertiserEmail] = payerWallet.balance;
 
-      // Credit Admin wallet atomically
       const adminWallet = this.ensureWallet(MPESA_CONFIG.ADMIN_WALLET_ID);
-      adminWallet.balance = Math.floor(adminWallet.balance) + totalAmount;
-      adminWallet.lifetimeEarnings = (adminWallet.lifetimeEarnings || 0) + totalAmount;
+      adminWallet.balance = Math.floor(adminWallet.balance) + adminShare;
+      adminWallet.lifetimeEarnings = (adminWallet.lifetimeEarnings || 0) + adminShare;
       adminWallet.updatedAt = now;
       this.data.wallets[MPESA_CONFIG.ADMIN_WALLET_ID] = adminWallet.balance;
 
+      const ownerWallet = this.ensureWallet(ownerEmail);
+      ownerWallet.balance = Math.floor(ownerWallet.balance) + ownerShare;
+      ownerWallet.lifetimeEarnings = (ownerWallet.lifetimeEarnings || 0) + ownerShare;
+      ownerWallet.updatedAt = now;
+      this.data.wallets[ownerEmail] = ownerWallet.balance;
+
       const hostTx: WalletTransaction = {
         id: 'wtx_' + now + '_adr_' + crypto.randomBytes(2).toString('hex'),
-        walletId: hostEmail,
-        wallet_id: hostEmail,
+        walletId: advertiserEmail,
+        wallet_id: advertiserEmail,
         direction: 'debit',
-        amount: totalAmount,
-        amountSc: totalAmount,
-        amount_sc: totalAmount,
+        amount: fee,
+        amountSc: fee,
+        amount_sc: fee,
         type: 'advert_expense',
         reference: ad.id,
         relatedPaymentId: paymentId,
         related_payment_id: paymentId,
+        transactionGroupId: txGroupId,
+        transaction_group_id: txGroupId,
         advertId: ad.id,
-        listingId: ad.listingId || ad.stayId,
-        hostEmail,
-        note: `Advert Expense: "${ad.title}" (${ad.days} days)`,
+        relatedAdvertId: ad.id,
+        listingId: stay.id,
+        carrierListingId: stay.id,
+        hostEmail: advertiserEmail,
+        note: `Advert fee: "${ad.title}" (${ad.days} days)`,
         createdAt: now,
         created_at: now,
       };
@@ -10121,37 +11383,65 @@ class DatabaseStore {
         walletId: MPESA_CONFIG.ADMIN_WALLET_ID,
         wallet_id: MPESA_CONFIG.ADMIN_WALLET_ID,
         direction: 'credit',
-        amount: totalAmount,
-        amountSc: totalAmount,
-        amount_sc: totalAmount,
+        amount: adminShare,
+        amountSc: adminShare,
+        amount_sc: adminShare,
         type: 'advert_fee',
         reference: ad.id,
         relatedPaymentId: paymentId,
         related_payment_id: paymentId,
+        transactionGroupId: txGroupId,
+        transaction_group_id: txGroupId,
         advertId: ad.id,
-        listingId: ad.listingId || ad.stayId,
-        hostEmail,
-        note: `Advert fee: "${ad.title}" (${ad.days} days) from ${hostEmail}`,
+        relatedAdvertId: ad.id,
+        listingId: stay.id,
+        carrierListingId: stay.id,
+        hostEmail: advertiserEmail,
+        note: `Advert fee (${ADMIN_SHARE_PERCENT}% admin share): "${ad.title}" (${ad.days} days) from ${advertiserEmail}`,
+        createdAt: now,
+        created_at: now,
+      };
+
+      const ownerTx: WalletTransaction = {
+        id: 'wtx_' + now + '_ocr_' + crypto.randomBytes(2).toString('hex'),
+        walletId: ownerEmail,
+        wallet_id: ownerEmail,
+        direction: 'credit',
+        amount: ownerShare,
+        amountSc: ownerShare,
+        amount_sc: ownerShare,
+        type: 'advert_earnings',
+        reference: ad.id,
+        relatedPaymentId: paymentId,
+        related_payment_id: paymentId,
+        transactionGroupId: txGroupId,
+        transaction_group_id: txGroupId,
+        advertId: ad.id,
+        relatedAdvertId: ad.id,
+        listingId: stay.id,
+        carrierListingId: stay.id,
+        hostEmail: ownerEmail,
+        note: `Advert earnings (${OWNER_SHARE_PERCENT}%): "${ad.title}" carried on "${stay.title}"`,
         createdAt: now,
         created_at: now,
       };
 
       const paymentRecord: PaymentRecord = {
         id: paymentId,
-        userId: hostEmail,
-        user_id: hostEmail,
+        userId: advertiserEmail,
+        user_id: advertiserEmail,
         userRole: payer?.role || 'owner',
-        userName: payer?.username || payer?.name || hostEmail,
-        hostEmail,
+        userName: payer?.username || payer?.name || advertiserEmail,
+        hostEmail: advertiserEmail,
         type: 'advert',
         kind: 'advert',
         method: 'wallet',
-        amountSc: totalAmount,
-        amount_sc: totalAmount,
-        amountKes: totalAmount,
-        amount_kes: totalAmount,
-        amount: totalAmount,
-        approvedAmount: totalAmount,
+        amountSc: fee,
+        amount_sc: fee,
+        amountKes: fee,
+        amount_kes: fee,
+        amount: fee,
+        approvedAmount: fee,
         walletPurpose: 'ADVERTISING',
         approvedBy: adminEmail,
         approved_by: adminEmail,
@@ -10175,41 +11465,65 @@ class DatabaseStore {
       if (!this.data.payments) this.data.payments = [];
       this.data.payments.unshift(paymentRecord);
       if (!this.data.walletTransactions) this.data.walletTransactions = [];
-      this.data.walletTransactions.unshift(hostTx, adminTx);
+      this.data.walletTransactions.unshift(hostTx, adminTx, ownerTx);
 
       const fiscalYear = getEATParts(now).year;
       if (!this.data.ledgerEntries) this.data.ledgerEntries = [];
-      this.data.ledgerEntries.unshift({
-        id: 'ledg_' + now + '_' + crypto.randomBytes(2).toString('hex'),
-        fromWallet: hostEmail,
-        toWallet: MPESA_CONFIG.ADMIN_WALLET_ID,
-        amount: totalAmount,
-        type: 'ad_fee',
-        referenceId: ad.id,
-        paymentCode: uniquePaymentCode,
-        purpose: 'ADVERTISING',
-        fiscalYear,
-        depositorName: payer?.name || payer?.username || hostEmail,
-        depositorRole: payer?.role || 'owner',
-        approvingAdmin: adminEmail,
-        description: `Advert fee for "${ad.title}" (${ad.days} days) on listing ${stay?.title || ad.stayId}`,
-        createdAt: now,
-      });
+      this.data.ledgerEntries.unshift(
+        {
+          id: 'ledg_' + now + '_adm_' + crypto.randomBytes(2).toString('hex'),
+          fromWallet: advertiserEmail,
+          toWallet: MPESA_CONFIG.ADMIN_WALLET_ID,
+          amount: adminShare,
+          type: 'ad_fee',
+          referenceId: ad.id,
+          transactionGroupId: txGroupId,
+          carrierListingId: stay.id,
+          relatedAdvertId: ad.id,
+          paymentCode: uniquePaymentCode,
+          purpose: 'ADVERTISING',
+          fiscalYear,
+          depositorName: payer?.name || payer?.username || advertiserEmail,
+          depositorRole: payer?.role || 'owner',
+          approvingAdmin: adminEmail,
+          description: `Advert fee (${ADMIN_SHARE_PERCENT}% admin share) for "${ad.title}" (${ad.days} days) on "${stay.title}"`,
+          createdAt: now,
+        },
+        {
+          id: 'ledg_' + now + '_own_' + crypto.randomBytes(2).toString('hex'),
+          fromWallet: advertiserEmail,
+          toWallet: ownerEmail,
+          amount: ownerShare,
+          type: 'ad_revenue',
+          referenceId: ad.id,
+          transactionGroupId: txGroupId,
+          carrierListingId: stay.id,
+          relatedAdvertId: ad.id,
+          paymentCode: uniquePaymentCode,
+          purpose: 'ADVERTISING',
+          fiscalYear,
+          depositorName: payer?.name || payer?.username || advertiserEmail,
+          depositorRole: payer?.role || 'owner',
+          approvingAdmin: adminEmail,
+          description: `Advert earnings (${OWNER_SHARE_PERCENT}% owner share) for "${ad.title}" on "${stay.title}"`,
+          createdAt: now,
+        }
+      );
 
       this.recordAdminWalletEntry({
         id: 'awe_' + paymentId,
         sourceKind: 'SERVICE_REVENUE',
-        depositorName: payer?.name || payer?.username || hostEmail,
-        depositorId: hostEmail,
+        depositorName: payer?.name || payer?.username || advertiserEmail,
+        depositorId: advertiserEmail,
         depositorRole: payer?.role || 'owner',
         timestampUtc: now,
         fiscalYear,
         paymentCode: uniquePaymentCode,
-        amount: totalAmount,
+        amount: adminShare,
         purpose: 'ADVERTISING',
-        subPurpose: 'Advert fee',
+        subPurpose: `Advert fee (${ADMIN_SHARE_PERCENT}% admin share)`,
         approvingAdmin: adminEmail,
-        description: `Advert fee · "${ad.title}" (${ad.days} days) by ${hostEmail}`,
+        description: `Advert fee (${ADMIN_SHARE_PERCENT}% admin share) · "${ad.title}" (${ad.days} days) by ${advertiserEmail} (Owner ${ownerEmail}: KES ${ownerShare})`,
         relatedPaymentId: paymentId,
       });
 
@@ -10219,55 +11533,561 @@ class DatabaseStore {
       ad.startsAt = now;
       ad.end_at = endAt;
       ad.expiresAt = endAt;
-      ad.amount_paid = totalAmount;
-      ad.amountPaid = totalAmount;
-      ad.platformFee = totalAmount;
-      ad.hostNet = 0;
+      ad.amount_paid = fee;
+      ad.amountPaid = fee;
+      ad.fee = fee;
+      ad.platformFee = adminShare;
+      ad.adminShare = adminShare;
+      ad.hostNet = ownerShare;
+      ad.ownerShare = ownerShare;
+      ad.ownerId = ownerEmail;
+      ad.carrier_listing_id = stay.id;
       ad.approvedBy = adminEmail;
       ad.approvedAt = now;
       ad.approvedPaymentId = paymentId;
+      ad.transaction_group_id = txGroupId;
       ad.hostTxId = hostTx.id;
       ad.adminTxId = adminTx.id;
+      ad.ownerTxId = ownerTx.id;
       ad.admin_feedback = null;
       ad.rejectionReason = undefined;
-      ad.listingId = ad.listingId || ad.stayId;
-      ad.hostEmail = hostEmail;
+      ad.listingId = stay.id;
+      ad.hostEmail = advertiserEmail;
 
       this.createAuditLog({
         id: 'aud_' + now + '_' + crypto.randomBytes(2).toString('hex'),
         action: 'ad_approved',
         actorEmail: adminEmail,
-        details: `Approved advert #${ad.id} ("${ad.title}", ${ad.days} days). Debited host ${hostEmail} KES ${totalAmount} and credited Admin Wallet Advert fee KES ${totalAmount}.`,
+        details: `Approved advert #${ad.id} ("${ad.title}", ${ad.days} days). Fee KES ${fee} split 50/50 -> Admin KES ${adminShare}, Owner (${ownerEmail}) KES ${ownerShare}.`,
         createdAt: now,
       });
 
-      const startLabel = new Date(now).toLocaleDateString('en-KE', { year: 'numeric', month: 'short', day: 'numeric' });
-      const endLabel = new Date(endAt).toLocaleDateString('en-KE', { year: 'numeric', month: 'short', day: 'numeric' });
       this.createNotification({
         id: 'notif_adapp_' + now + '_' + crypto.randomBytes(2).toString('hex'),
-        userEmail: hostEmail,
+        userEmail: advertiserEmail,
         title: 'Advert Approved & Active',
-        message: `Your advert "${ad.title}" has been approved! KES ${totalAmount.toLocaleString()} was deducted from your wallet. Active from ${startLabel} to ${endLabel} (${ad.days} days).`,
+        message: `Your advert "${ad.title}" is now live! KES ${fee.toLocaleString()} deducted (KES ${ownerShare.toLocaleString()} owner share, KES ${adminShare.toLocaleString()} admin share).`,
         read: false,
-        link: `/#stay-${ad.stayId}`,
+        link: `/#stay-${stay.id}`,
+        type: 'payment',
+        createdAt: now,
+      });
+
+      this.createNotification({
+        id: 'notif_adown_' + now + '_' + crypto.randomBytes(2).toString('hex'),
+        userEmail: ownerEmail,
+        title: `Your listing earned Ksh ${ownerShare.toLocaleString()} from an advert.`,
+        message: `Your listing "${stay.title}" is carrying "${ad.title}". Your listing earned Ksh ${ownerShare.toLocaleString()} from an advert.`,
+        read: false,
+        link: `/#owner`,
         type: 'payment',
         createdAt: now,
       });
 
       this.invalidateFeedCache('stay');
       this.save();
-      this.emitWalletUpdate(hostEmail, {
+      this.emitWalletUpdate(advertiserEmail, {
         eventType: 'advert_approved',
         paymentId,
-        approvedAmount: totalAmount,
+        approvedAmount: fee,
       });
+      if (ownerEmail !== advertiserEmail) {
+        this.emitWalletUpdate(ownerEmail, {
+          eventType: 'advert_earnings_received',
+          paymentId,
+          approvedAmount: ownerShare,
+        });
+      }
       this.emitWalletUpdate(MPESA_CONFIG.ADMIN_WALLET_ID, {
         eventType: 'advert_fee_received',
         paymentId,
-        approvedAmount: totalAmount,
+        approvedAmount: adminShare,
       });
       return ad;
     });
+  }
+
+  public refundAdRequest(
+    id: string,
+    adminEmail: string,
+    reason?: string
+  ): {
+    ad: AdRequest;
+    refund: AdvertRefundRecord;
+    advertiserWalletBalance: number;
+    ownerWalletBalance: number;
+    adminWalletBalance: number;
+  } {
+    if (!this.data.adRequests) this.data.adRequests = [];
+    const ad = this.data.adRequests.find(a => a.id === id);
+    if (!ad) {
+      const err: any = new Error('Advert not found.');
+      err.status = 404;
+      throw err;
+    }
+
+    if (ad.status === 'refunded') {
+      const existingRefund = (this.data.advertRefunds || []).find(r => r.advertId === ad.id);
+      if (existingRefund) {
+        const ownerEmail = (ad.ownerId || ad.hostEmail || '').toLowerCase().trim();
+        const advEmail = (ad.advertiserEmail || ad.hostEmail || '').toLowerCase().trim();
+        return {
+          ad,
+          refund: existingRefund,
+          advertiserWalletBalance: this.getWalletBalance(advEmail),
+          ownerWalletBalance: ownerEmail ? this.getWalletBalance(ownerEmail) : 0,
+          adminWalletBalance: this.getWalletBalance(MPESA_CONFIG.ADMIN_WALLET_ID),
+        };
+      }
+    }
+
+    if (ad.status !== 'active' && ad.status !== 'approved' && ad.status !== 'expired') {
+      throw new Error(`Advert cannot be refunded because its status is "${ad.status}".`);
+    }
+
+    const cleanReason = stripHtmlTags(String(reason || '')).trim() || 'Administrative advert cancellation & refund';
+    const advertiserEmail = (ad.advertiserEmail || ad.hostEmail || '').toLowerCase().trim();
+    const ownerEmail = (ad.ownerId || '').toLowerCase().trim();
+    const fee = Math.floor(Number(ad.fee ?? ad.totalAmount ?? 0));
+    const computedSplit = splitAdvertFee(fee);
+    const adminShare = Math.floor(Number(ad.adminShare ?? ad.platformFee ?? computedSplit.adminShare));
+    const ownerShare = Math.floor(Number(ad.ownerShare ?? ad.hostNet ?? (ownerEmail ? computedSplit.ownerShare : 0)));
+
+    return this.runAtomicWalletTransaction(() => {
+      const now = Date.now();
+      const refundGroupId = 'adrefgrp_' + now + '_' + crypto.randomBytes(2).toString('hex');
+      const refundId = 'adref_' + now + '_' + crypto.randomBytes(2).toString('hex');
+      const refundCode = `ADREF_${ad.id.slice(-6).toUpperCase()}_${now.toString().slice(-4)}`;
+
+      const adminWallet = this.ensureWallet(MPESA_CONFIG.ADMIN_WALLET_ID);
+      if (Math.floor(adminWallet.balance) < adminShare) {
+        throw new Error(`Insufficient Admin wallet balance to reverse KES ${adminShare.toLocaleString()} admin share.`);
+      }
+
+      let ownerDebited = 0;
+      let ownerShortfallKes = 0;
+      let ownerWalletBalance = 0;
+      if (ownerEmail && ownerShare > 0) {
+        const ownerWallet = this.ensureWallet(ownerEmail);
+        const ownerBal = Math.floor(Math.max(0, Number(ownerWallet.balance) || 0));
+        // Protect owner wallet from ever going negative if they already withdrew/spent earnings
+        ownerDebited = Math.min(ownerShare, ownerBal);
+        ownerShortfallKes = Math.max(0, ownerShare - ownerDebited);
+        if (ownerDebited > 0) {
+          ownerWallet.balance = ownerBal - ownerDebited;
+          ownerWallet.updatedAt = now;
+          this.data.wallets[ownerEmail] = ownerWallet.balance;
+        }
+        ownerWalletBalance = ownerWallet.balance;
+      }
+
+      // Debit admin share
+      adminWallet.balance = Math.floor(adminWallet.balance) - adminShare;
+      adminWallet.updatedAt = now;
+      this.data.wallets[MPESA_CONFIG.ADMIN_WALLET_ID] = adminWallet.balance;
+
+      // Credit advertiser with exact recovered amounts (preserves global money conservation)
+      const totalCreditedToAdvertiser = adminShare + ownerDebited;
+      const advWallet = this.ensureWallet(advertiserEmail);
+      advWallet.balance = Math.floor(advWallet.balance) + totalCreditedToAdvertiser;
+      advWallet.updatedAt = now;
+      this.data.wallets[advertiserEmail] = advWallet.balance;
+
+      if (!this.data.walletTransactions) this.data.walletTransactions = [];
+      if (!this.data.ledgerEntries) this.data.ledgerEntries = [];
+
+      const adminRevTx: WalletTransaction = {
+        id: `wtx_${now}_refadm_${crypto.randomBytes(2).toString('hex')}`,
+        walletId: MPESA_CONFIG.ADMIN_WALLET_ID,
+        wallet_id: MPESA_CONFIG.ADMIN_WALLET_ID,
+        direction: 'debit',
+        amount: adminShare,
+        amountSc: adminShare,
+        amount_sc: adminShare,
+        type: 'advert_refund_debit',
+        reference: ad.id,
+        transactionGroupId: refundGroupId,
+        transaction_group_id: refundGroupId,
+        relatedAdvertId: ad.id,
+        carrierListingId: ad.carrier_listing_id || ad.stayId,
+        note: `Advert refund reversal (${ADMIN_SHARE_PERCENT}% admin share): "${ad.title}"`,
+        createdAt: now,
+        created_at: now,
+      };
+      this.data.walletTransactions.unshift(adminRevTx);
+
+      const advCreditTx: WalletTransaction = {
+        id: `wtx_${now}_refadv_${crypto.randomBytes(2).toString('hex')}`,
+        walletId: advertiserEmail,
+        wallet_id: advertiserEmail,
+        direction: 'credit',
+        amount: totalCreditedToAdvertiser,
+        amountSc: totalCreditedToAdvertiser,
+        amount_sc: totalCreditedToAdvertiser,
+        type: 'advert_refund',
+        reference: ad.id,
+        transactionGroupId: refundGroupId,
+        transaction_group_id: refundGroupId,
+        relatedAdvertId: ad.id,
+        carrierListingId: ad.carrier_listing_id || ad.stayId,
+        note: `Advert refund credited for "${ad.title}": ${cleanReason}`,
+        createdAt: now,
+        created_at: now,
+      };
+      this.data.walletTransactions.unshift(advCreditTx);
+
+      const fiscalYear = getEATParts(now).year;
+      this.data.ledgerEntries.unshift({
+        id: `ledg_${now}_refadm_${crypto.randomBytes(2).toString('hex')}`,
+        fromWallet: MPESA_CONFIG.ADMIN_WALLET_ID,
+        toWallet: advertiserEmail,
+        amount: adminShare,
+        type: 'refund',
+        referenceId: ad.id,
+        transactionGroupId: refundGroupId,
+        carrierListingId: ad.carrier_listing_id || ad.stayId,
+        relatedAdvertId: ad.id,
+        paymentCode: refundCode,
+        purpose: 'ADVERTISING',
+        fiscalYear,
+        approvingAdmin: adminEmail,
+        description: `Advert refund reversal (Admin 50% share KES ${adminShare}) for "${ad.title}" — ${cleanReason}`,
+        createdAt: now,
+      });
+
+      if (ownerDebited > 0 && ownerEmail) {
+        const ownerRevTx: WalletTransaction = {
+          id: `wtx_${now}_refown_${crypto.randomBytes(2).toString('hex')}`,
+          walletId: ownerEmail,
+          wallet_id: ownerEmail,
+          direction: 'debit',
+          amount: ownerDebited,
+          amountSc: ownerDebited,
+          amount_sc: ownerDebited,
+          type: 'advert_earnings_reversal',
+          reference: ad.id,
+          transactionGroupId: refundGroupId,
+          transaction_group_id: refundGroupId,
+          relatedAdvertId: ad.id,
+          carrierListingId: ad.carrier_listing_id || ad.stayId,
+          note: `Advert earnings reversal for refunded advert "${ad.title}"`,
+          createdAt: now,
+          created_at: now,
+        };
+        this.data.walletTransactions.unshift(ownerRevTx);
+        this.data.ledgerEntries.unshift({
+          id: `ledg_${now}_refown_${crypto.randomBytes(2).toString('hex')}`,
+          fromWallet: ownerEmail,
+          toWallet: advertiserEmail,
+          amount: ownerDebited,
+          type: 'refund',
+          referenceId: ad.id,
+          transactionGroupId: refundGroupId,
+          carrierListingId: ad.carrier_listing_id || ad.stayId,
+          relatedAdvertId: ad.id,
+          paymentCode: refundCode,
+          purpose: 'ADVERTISING',
+          fiscalYear,
+          approvingAdmin: adminEmail,
+          description: `Advert refund reversal (Listing owner 50% share KES ${ownerDebited}) for "${ad.title}" — ${cleanReason}`,
+          createdAt: now,
+        });
+      }
+
+      this.recordAdminWalletEntry({
+        id: `awe_${refundId}`,
+        sourceKind: 'SPECIAL_REFUND',
+        depositorName: advertiserEmail,
+        depositorId: advertiserEmail,
+        depositorRole: (this.findUserByEmail(advertiserEmail)?.role || 'owner') as UserRole,
+        timestampUtc: now,
+        fiscalYear,
+        paymentCode: refundCode,
+        amount: -adminShare,
+        purpose: 'ADVERTISING',
+        subPurpose: 'Advert fee refund (50% admin share)',
+        approvingAdmin: adminEmail,
+        description: `Advert refund reversal (-KES ${adminShare} admin share) for #${ad.id}: ${cleanReason}`,
+        reason: cleanReason,
+        originalPaymentCode: ad.approvedPaymentId || ad.id,
+      });
+
+      const ownerAlertFlagged = ownerShortfallKes > 0;
+      const refundRecord: AdvertRefundRecord = {
+        id: refundId,
+        advertId: ad.id,
+        transactionGroupId: refundGroupId,
+        advertiserEmail,
+        ownerId: ownerEmail,
+        fee,
+        adminReversedKes: adminShare,
+        ownerReversedKes: ownerDebited,
+        ownerShortfallKes,
+        ownerAlertFlagged,
+        reason: cleanReason,
+        refundedBy: adminEmail,
+        createdAt: now,
+      };
+      if (!this.data.advertRefunds) this.data.advertRefunds = [];
+      this.data.advertRefunds.unshift(refundRecord);
+
+      ad.status = 'refunded';
+      ad.refundedAt = now;
+      ad.refundedBy = adminEmail;
+      ad.refundReason = cleanReason;
+      ad.end_at = now;
+      ad.expiresAt = now;
+      if (ownerAlertFlagged) ad.ownerAlertFlagged = true;
+
+      this.createAuditLog({
+        id: `aud_${now}_adref_${crypto.randomBytes(2).toString('hex')}`,
+        action: ownerAlertFlagged ? 'ad_refunded_owner_shortfall' : 'ad_refunded',
+        actorEmail: adminEmail,
+        details: ownerAlertFlagged
+          ? `Refunded advert #${ad.id} (${cleanReason}). Reversed Admin KES ${adminShare}, recovered Owner KES ${ownerDebited}/${ownerShare} (owner wallet floored at KES 0, SHORTFALL flagged: KES ${ownerShortfallKes}).`
+          : `Refunded advert #${ad.id} (${cleanReason}). Reversed Admin KES ${adminShare} and Owner KES ${ownerDebited} back to ${advertiserEmail}.`,
+        createdAt: now,
+      });
+
+      if (ownerAlertFlagged) {
+        this.createNotification({
+          id: `notif_refshort_${now}_${crypto.randomBytes(2).toString('hex')}`,
+          userEmail: MPESA_CONFIG.ADMIN_WALLET_ID,
+          title: 'Advert Refund Shortfall Alert',
+          message: `Advert #${ad.id} was refunded, but listing owner (${ownerEmail}) had already spent KES ${ownerShortfallKes.toLocaleString()} of their earnings. Owner wallet kept at KES 0 (never negative) and flagged for review.`,
+          read: false,
+          link: '/admin/finance',
+          type: 'system',
+          createdAt: now,
+        });
+        logger.warn('advert_refund_owner_shortfall', {
+          adId: ad.id,
+          ownerEmail,
+          expectedOwnerReversal: ownerShare,
+          actualOwnerReversal: ownerDebited,
+          ownerShortfallKes,
+        });
+      }
+
+      this.createNotification({
+        id: `notif_adref_${now}_${crypto.randomBytes(2).toString('hex')}`,
+        userEmail: advertiserEmail,
+        title: 'Advert Refunded',
+        message: `Your advert "${ad.title}" was refunded (KES ${totalCreditedToAdvertiser.toLocaleString()} returned to your wallet). Reason: ${cleanReason}`,
+        read: false,
+        link: '/#owner',
+        type: 'payment',
+        createdAt: now,
+      });
+
+      this.invalidateFeedCache('stay');
+      this.save();
+      this.emitWalletUpdate(advertiserEmail, { eventType: 'advert_refunded', approvedAmount: totalCreditedToAdvertiser });
+      if (ownerEmail && ownerEmail !== advertiserEmail) {
+        this.emitWalletUpdate(ownerEmail, { eventType: 'advert_earnings_reversed', approvedAmount: ownerDebited });
+      }
+      this.emitWalletUpdate(MPESA_CONFIG.ADMIN_WALLET_ID, { eventType: 'advert_fee_reversed', approvedAmount: adminShare });
+
+      return {
+        ad,
+        refund: refundRecord,
+        advertiserWalletBalance: advWallet.balance,
+        ownerWalletBalance,
+        adminWalletBalance: adminWallet.balance,
+      };
+    });
+  }
+
+  public getAdvertRevenueReport(params?: { period?: 'day' | 'week' | 'month' | 'all' }) {
+    const now = Date.now();
+    const dayAgo = now - 864e5;
+    const weekAgo = now - 7 * 864e5;
+    const monthAgo = now - 30 * 864e5;
+    const period = params?.period || 'all';
+
+    const paidAds = (this.data.adRequests || []).filter(
+      a => a.status === 'active' || a.status === 'approved' || a.status === 'expired' || a.status === 'refunded'
+    );
+
+    const summarize = (list: AdRequest[]) => {
+      let totalFees = 0;
+      let totalAdminShare = 0;
+      let totalOwnerShare = 0;
+      let totalRefunded = 0;
+      let flaggedRefundCount = 0;
+      for (const a of list) {
+        const fee = Math.floor(Number(a.fee ?? a.totalAmount ?? 0));
+        const adm = Math.floor(Number(a.adminShare ?? a.platformFee ?? fee));
+        const own = Math.floor(Number(a.ownerShare ?? a.hostNet ?? 0));
+        totalFees += fee;
+        totalAdminShare += adm;
+        totalOwnerShare += own;
+        if (a.status === 'refunded') {
+          const ref = (this.data.advertRefunds || []).find(r => r.advertId === a.id);
+          totalRefunded += (ref?.adminReversedKes || adm) + (ref?.ownerReversedKes || own);
+          if (ref?.ownerAlertFlagged || a.ownerAlertFlagged) flaggedRefundCount += 1;
+        }
+      }
+      return {
+        advertCount: list.length,
+        totalFees,
+        totalAdminShare,
+        totalOwnerShare,
+        totalRefunded,
+        flaggedRefundCount,
+      };
+    };
+
+    const rows = paidAds
+      .filter(a => {
+        const ts = a.approvedAt || a.createdAt || 0;
+        if (period === 'day') return ts >= dayAgo;
+        if (period === 'week') return ts >= weekAgo;
+        if (period === 'month') return ts >= monthAgo;
+        return true;
+      })
+      .sort((a, b) => (b.approvedAt || b.createdAt || 0) - (a.approvedAt || a.createdAt || 0))
+      .map(a => {
+        const listingId = a.carrier_listing_id || a.stayId || a.listingId || '';
+        const stay = (this.data.stays || []).find(s => s.id === listingId);
+        const ownerEmail = (a.ownerId || stay?.ownerEmail || '').toLowerCase().trim();
+        const ownerUser = ownerEmail ? this.findUserByEmail(ownerEmail) : undefined;
+        const fee = Math.floor(Number(a.fee ?? a.totalAmount ?? 0));
+        const adminShare = Math.floor(Number(a.adminShare ?? a.platformFee ?? fee));
+        const ownerShare = Math.floor(Number(a.ownerShare ?? a.hostNet ?? 0));
+        const ref = (this.data.advertRefunds || []).find(r => r.advertId === a.id);
+        return {
+          adId: a.id,
+          title: a.title,
+          advertiserEmail: a.advertiserEmail || a.hostEmail,
+          carrierListingId: listingId,
+          carrierListingTitle: stay?.title || listingId,
+          ownerId: ownerEmail,
+          ownerName: ownerUser?.name || ownerUser?.username || ownerEmail,
+          fee,
+          adminShare,
+          ownerShare,
+          status: a.status,
+          transactionGroupId: a.transaction_group_id || null,
+          createdAt: a.approvedAt || a.createdAt,
+          refundedAt: a.refundedAt || null,
+          ownerShortfallKes: ref?.ownerShortfallKes || 0,
+          ownerAlertFlagged: Boolean(a.ownerAlertFlagged || ref?.ownerAlertFlagged),
+        };
+      });
+
+    return {
+      period,
+      splitRule: { adminPercent: ADMIN_SHARE_PERCENT, ownerPercent: OWNER_SHARE_PERCENT },
+      totals: {
+        day: summarize(paidAds.filter(a => (a.approvedAt || a.createdAt || 0) >= dayAgo)),
+        week: summarize(paidAds.filter(a => (a.approvedAt || a.createdAt || 0) >= weekAgo)),
+        month: summarize(paidAds.filter(a => (a.approvedAt || a.createdAt || 0) >= monthAgo)),
+        all: summarize(paidAds),
+      },
+      adverts: rows,
+    };
+  }
+
+  public reconcileAdvertPayments(actorEmail: string = 'system') {
+    const anomalies: Array<{ adId: string; code: string; message: string }> = [];
+    const paidAds = (this.data.adRequests || []).filter(
+      a =>
+        (a.status === 'active' || a.status === 'approved' || a.status === 'expired' || a.status === 'refunded') &&
+        Boolean(a.approvedPaymentId)
+    );
+
+    let checkedAdverts = 0;
+    for (const ad of paidAds) {
+      checkedAdverts += 1;
+      const fee = Math.floor(Number(ad.fee ?? ad.totalAmount ?? 0));
+      const adminShare = Math.floor(Number(ad.adminShare ?? ad.platformFee ?? 0));
+      const ownerShare = Math.floor(Number(ad.ownerShare ?? ad.hostNet ?? 0));
+
+      if (adminShare + ownerShare !== fee) {
+        anomalies.push({
+          adId: ad.id,
+          code: 'SPLIT_SUM_MISMATCH',
+          message: `Advert ${ad.id} split mismatch: adminShare (${adminShare}) + ownerShare (${ownerShare}) !== fee (${fee}).`,
+        });
+      }
+
+      // Check 50/50 rule on split adverts created with transaction_group_id
+      if (ad.transaction_group_id && fee > 0) {
+        const expected = splitAdvertFee(fee);
+        if (adminShare !== expected.adminShare || ownerShare !== expected.ownerShare) {
+          anomalies.push({
+            adId: ad.id,
+            code: 'SPLIT_RATIO_MISMATCH',
+            message: `Advert ${ad.id} split (${ownerShare}/${adminShare}) violates 50/50 rule (${expected.ownerShare}/${expected.adminShare}) for fee ${fee}.`,
+          });
+        }
+
+        const ledgerForAd = (this.data.ledgerEntries || []).filter(
+          l => l.referenceId === ad.id && (l.type === 'ad_fee' || l.type === 'ad_revenue')
+        );
+        const ledgerSum = ledgerForAd.reduce((acc, l) => acc + Math.floor(Number(l.amount || 0)), 0);
+        if (ledgerSum !== fee) {
+          anomalies.push({
+            adId: ad.id,
+            code: 'LEDGER_MISMATCH',
+            message: `Advert ${ad.id} ledger sum (${ledgerSum}) does not match advert fee (${fee}).`,
+          });
+        }
+      }
+    }
+
+    // Verify no negative owner wallets anywhere
+    for (const [email, bal] of Object.entries(this.data.wallets || {})) {
+      if (Number(bal) < 0) {
+        anomalies.push({
+          adId: 'wallet:' + email,
+          code: 'NEGATIVE_WALLET_BALANCE',
+          message: `Wallet ${email} has negative balance ${bal}.`,
+        });
+      }
+    }
+
+    const walletRecon = this.getWalletReconciliation();
+    const flaggedShortfalls = (this.data.advertRefunds || []).filter(r => r.ownerAlertFlagged).length;
+    const healthy = anomalies.length === 0 && walletRecon.totalAnomalies === 0;
+
+    if (!healthy) {
+      logger.error('advert_payment_reconciliation_anomaly', {
+        actorEmail,
+        anomalyCount: anomalies.length,
+        walletAnomalies: walletRecon.totalAnomalies,
+        anomalies,
+      });
+      this.createNotification({
+        id: `notif_adrecon_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        userEmail: MPESA_CONFIG.ADMIN_WALLET_ID,
+        title: 'Advert Payment Check Alert',
+        message: `Check payments detected ${anomalies.length} advert anomaly(ies) and ${walletRecon.totalAnomalies} wallet ledger discrepancy(ies).`,
+        read: false,
+        link: '/admin/finance',
+        type: 'system',
+        createdAt: Date.now(),
+      });
+      this.save();
+    } else {
+      logger.info('advert_payment_reconciliation_clean', {
+        actorEmail,
+        checkedAdverts,
+        flaggedShortfalls,
+      });
+    }
+
+    return {
+      healthy,
+      checkedAdverts,
+      anomalyCount: anomalies.length,
+      anomalies,
+      walletMismatches: walletRecon.mismatches,
+      walletAnomalies: walletRecon.totalAnomalies,
+      flaggedShortfalls,
+      checkedAt: Date.now(),
+    };
   }
 
   public rejectAdRequest(id: string, adminEmail: string, reason?: string): AdRequest | null {
@@ -11283,7 +13103,9 @@ class DatabaseStore {
 
     return profiles.map(p => {
       const activeUnlock = this.checkActiveContactUnlock(p.id, viewerEmail, clientSessionId);
-      const isLikedByViewer = viewerEmail ? (p.likedByUserEmails || []).includes(viewerEmail) : false;
+      const isLikedByViewer = viewerEmail
+        ? this.isUserLikingTarget(viewerEmail, 'trip_dating', p.id) || (p.likedByUserEmails || []).includes(viewerEmail)
+        : false;
 
       if (activeUnlock && activeUnlock.expiresAt > now) {
         return {
@@ -11398,7 +13220,9 @@ class DatabaseStore {
 
     const hydrated = pageSlice.map(p => {
       const activeUnlock = this.checkActiveContactUnlock(p.id, viewerEmail, clientSessionId);
-      const isLikedByViewer = viewerEmail ? (p.likedByUserEmails || []).includes(viewerEmail) : false;
+      const isLikedByViewer = viewerEmail
+        ? this.isUserLikingTarget(viewerEmail, 'trip_dating', p.id) || (p.likedByUserEmails || []).includes(viewerEmail)
+        : false;
       if (activeUnlock && activeUnlock.expiresAt > now) {
         return {
           ...p,
@@ -11824,39 +13648,31 @@ class DatabaseStore {
     return updated;
   }
 
-  public toggleLikeTripDatingProfile(id: string, userEmail: string) {
-    if (!this.data.tripDatingProfiles) this.data.tripDatingProfiles = SEED_TRIP_DATING_PROFILES;
-    const profile = this.data.tripDatingProfiles.find(p => p.id === id);
-    if (!profile) throw new Error('Profile not found');
-
-    if (!profile.likedByUserEmails) profile.likedByUserEmails = [];
-    const index = profile.likedByUserEmails.indexOf(userEmail);
-
-    let liked = false;
-    if (index > -1) {
-      profile.likedByUserEmails.splice(index, 1);
-      profile.likes = Math.max(0, (profile.likes || 1) - 1);
-      liked = false;
-    } else {
-      profile.likedByUserEmails.push(userEmail);
-      profile.likes = (profile.likes || 0) + 1;
-      liked = true;
-    }
-
-    this.invalidateFeedCache('trip_dating');
-    this.save();
-    return { liked, totalLikes: profile.likes };
+  public toggleLikeTripDatingProfile(id: string, userEmail: string, actorUser?: User | null) {
+    const res = this.toggleLikeTarget(userEmail, 'trip_dating', id, undefined, actorUser);
+    return { liked: res.isLiked, totalLikes: res.likesCount };
   }
 
-  public incrementTripDatingProfileViews(id: string) {
-    if (!this.data.tripDatingProfiles) this.data.tripDatingProfiles = SEED_TRIP_DATING_PROFILES;
-    const profile = this.data.tripDatingProfiles.find(p => p.id === id);
-    if (profile) {
+  public incrementTripDatingProfileViews(id: string, viewerId?: string, sessionId?: string, actorUser?: User | null) {
+    if (!viewerId && !sessionId) {
+      if (!this.data.tripDatingProfiles) this.data.tripDatingProfiles = SEED_TRIP_DATING_PROFILES;
+      const profile = this.data.tripDatingProfiles.find(p => p.id === id);
+      if (!profile) return 0;
+      if (!this.isTripDatingApprovedPublic(profile)) {
+        const err: any = new Error('Profile is not approved for public viewing.');
+        err.status = 403;
+        throw err;
+      }
+      if (!this.data.engagementBaselines) this.data.engagementBaselines = {};
       profile.views = (profile.views || 0) + 1;
+      const vRows = (this.data.targetViews || []).filter(v => v.targetType === 'trip_dating' && v.targetId === id).length;
+      this.data.engagementBaselines[`profileViews:${id}`] = Math.max(0, profile.views - vRows);
+      this.emitEngagementUpdate({ targetType: 'trip_dating', targetId: id, viewsCount: profile.views });
       this.save();
       return profile.views;
     }
-    return 0;
+    const res = this.recordTargetView('trip_dating', id, viewerId, sessionId, actorUser);
+    return res.viewsCount;
   }
 
   public unlockTripDatingWithWallet(opts: {
@@ -12736,6 +14552,7 @@ class DatabaseStore {
       stay.moderationStatus = 'approved';
       stay.moderationState = 'APPROVED';
       stay.isDelisted = false;
+      stay.ownerSubscriptionExpired = false;
       stay.moderationReason = undefined;
       stay.admin_feedback = null;
       stay.reviewed_at = now;
@@ -12761,6 +14578,7 @@ class DatabaseStore {
       stay.status = 'delisted';
       stay.publishState = 'DECLINED';
       stay.published_at = null;
+      stay.isApprovedByAdmin = false;
       stay.moderationStatus = 'suspended';
       stay.moderationState = 'DECLINED';
       stay.moderationReason = cleanReason;
@@ -12777,6 +14595,7 @@ class DatabaseStore {
       stay.moderationStatus = 'approved';
       stay.moderationState = 'APPROVED';
       stay.isDelisted = false;
+      stay.ownerSubscriptionExpired = false;
       stay.moderationReason = undefined;
       stay.admin_feedback = null;
       stay.reviewed_at = now;
@@ -12787,6 +14606,8 @@ class DatabaseStore {
       stay.status = 'delisted';
       stay.publishState = 'DECLINED';
       stay.published_at = null;
+      stay.isApprovedByAdmin = false;
+      stay.moderationStatus = 'rejected';
       stay.moderationState = 'DECLINED';
       stay.isDelisted = true;
       stay.moderationReason = cleanReason;
@@ -12943,11 +14764,13 @@ class DatabaseStore {
         hasPaidSubscription: true,
       });
 
-      // Restore any expired stays
+      // Restore any approved stays cleanly
       this.data.stays.forEach(s => {
-        if (s.ownerEmail?.toLowerCase() === ownerEmail && (s.status === 'expired' || s.isDelisted)) {
+        if (s.ownerEmail?.toLowerCase() === ownerEmail && canonicalIsStayApprovedPublic(s)) {
           s.status = 'live';
+          s.publishState = 'PUBLISHED';
           s.isDelisted = false;
+          s.ownerSubscriptionExpired = false;
         }
       });
     } else if (action === 'revoke' || action === 'expire') {
@@ -12960,12 +14783,6 @@ class DatabaseStore {
         ...plan,
         status: 'expired',
         expiresAt: now,
-      });
-      // Expire stays
-      this.data.stays.forEach(s => {
-        if (s.ownerEmail?.toLowerCase() === ownerEmail) {
-          s.status = 'expired';
-        }
       });
     } else if (action === 'approve') {
       const durationMs = sub?.billing === 'annual' ? 365 * 864e5 : 30 * 864e5;
@@ -12985,9 +14802,11 @@ class DatabaseStore {
         period: sub?.billing || 'monthly',
       });
       this.data.stays.forEach(s => {
-        if (s.ownerEmail?.toLowerCase() === ownerEmail && (s.status === 'expired' || s.isDelisted)) {
+        if (s.ownerEmail?.toLowerCase() === ownerEmail && canonicalIsStayApprovedPublic(s)) {
           s.status = 'live';
+          s.publishState = 'PUBLISHED';
           s.isDelisted = false;
+          s.ownerSubscriptionExpired = false;
         }
       });
     } else if (action === 'reject') {
@@ -14049,20 +15868,7 @@ class DatabaseStore {
 
   // --- Listing Collections Join Table Helpers ---
   public extractCollectionIdsFromStay(stay: Partial<Stay>): AirBusCollectionId[] {
-    const valid = new Set<AirBusCollectionId>(['black-friday', 'work', 'local', 'worldwide', 'escapes', 'plus']);
-    const result = new Set<AirBusCollectionId>();
-    if (Array.isArray(stay.collections)) {
-      stay.collections.forEach(c => {
-        if (valid.has(c)) result.add(c);
-      });
-    }
-    if (stay.blackFridayOptIn) result.add('black-friday');
-    if (stay.isAirbusWork) result.add('work');
-    if (stay.isLocalGuideExperience) result.add('local');
-    if (stay.isWorldWide) result.add('worldwide');
-    if (stay.isEscapeOffer) result.add('escapes');
-    if (stay.isPlusVVVIP) result.add('plus');
-    return Array.from(result);
+    return extractCollectionIdsForStay(stay);
   }
 
   public syncListingCollections(stayId: string, collectionIds: AirBusCollectionId[], persist = true) {
@@ -14145,7 +15951,8 @@ class DatabaseStore {
         .map(j => j.listing_id)
     );
 
-    const allLive = this.getStays({ viewerUser: dbViewer, includeVVVIP: true });
+    const now = Date.now();
+    const allLive = this.getStays({ viewerUser: dbViewer, includeVVVIP: cleanSlug === 'plus' || isActivePlus || dbViewer?.role === 'admin' });
     // Cap each horizontal shelf cleanly at max 50 listings
     const matching = allLive
       .filter(s => {
@@ -14160,7 +15967,7 @@ class DatabaseStore {
       })
       .slice(0, 50);
 
-    // Deduplicate by ID preserving published_at DESC order
+    // Deduplicate by ID preserving canonical newest-first order
     const seen = new Set<string>();
     const deduped: Stay[] = [];
     for (const st of matching) {
@@ -14170,32 +15977,16 @@ class DatabaseStore {
       }
     }
 
-    const limit = Math.min(50, Math.max(1, Number(options?.limit) || 12));
-    let filtered = deduped;
-    if (options?.cursor && options.cursor.includes('|')) {
-      const [tsStr, cursorId] = options.cursor.split('|');
-      const cursorTs = Number(tsStr);
-      if (Number.isFinite(cursorTs)) {
-        filtered = deduped.filter(s => {
-          const ts = this.getStayPublishTimestamp(s);
-          return ts < cursorTs || (ts === cursorTs && s.id.localeCompare(cursorId) < 0);
-        });
-      }
-    }
-
-    const page = filtered.slice(0, limit);
-    const hasMore = filtered.length > limit;
-    const last = page[page.length - 1];
-    const nextCursor = hasMore && last ? `${this.getStayPublishTimestamp(last)}|${last.id}` : null;
+    const paged = paginateSortedStays(deduped, options?.cursor, Math.min(50, Math.max(1, Number(options?.limit) || 12)), now);
 
     return {
       collection: cleanSlug,
       locked: false,
       requiresVVVIP: cleanSlug === 'plus',
-      stays: page,
-      nextCursor,
-      hasMore,
-      totalCount: deduped.length,
+      stays: paged.stays,
+      nextCursor: paged.nextCursor,
+      hasMore: paged.hasMore,
+      totalCount: paged.totalCount,
     };
   }
 
@@ -14203,7 +15994,10 @@ class DatabaseStore {
     this.checkAllExpirations();
     const dbViewer = viewerUser ? this.findUserByEmail(viewerUser.email) || viewerUser : null;
     const isActivePlus = this.isActivePlusMember(dbViewer);
-    const allLive = this.getStays({ viewerUser: dbViewer, includeVVVIP: true });
+    const allLive = this.getStays({
+      viewerUser: dbViewer,
+      includeVVVIP: slug === 'plus' || isActivePlus || dbViewer?.role === 'admin',
+    });
     const joinedIds = new Set(
       (this.data.listing_collections || [])
         .filter(j => j.collection_id === slug)
@@ -14776,24 +16570,12 @@ class DatabaseStore {
     return post;
   }
 
-  public toggleLikePost(postId: string, userEmail: string): { liked: boolean; likes: number } {
+  public toggleLikePost(postId: string, userEmail: string, actorUser?: User | null): { liked: boolean; likes: number } {
     const post = this.getPostById(postId);
     if (!post) throw new Error('Post not found.');
-    if (!post.likedByUserEmails) post.likedByUserEmails = [];
-    const email = userEmail.toLowerCase();
-    const idx = post.likedByUserEmails.indexOf(email);
-    let liked = false;
-    if (idx >= 0) {
-      post.likedByUserEmails.splice(idx, 1);
-      post.likes = Math.max(0, (post.likes || 0) - 1);
-      liked = false;
-    } else {
-      post.likedByUserEmails.push(email);
-      post.likes = (post.likes || 0) + 1;
-      liked = true;
-    }
-    this.save();
-    return { liked, likes: post.likes };
+    const tType = post.type === 'short' ? 'short' : 'post';
+    const res = this.toggleLikeTarget(userEmail, tType, postId, undefined, actorUser);
+    return { liked: res.isLiked, likes: res.likesCount };
   }
 
   public addPostComment(postId: string, authorEmail: string, authorName: string, text: string): PostComment {
@@ -14892,8 +16674,21 @@ class DatabaseStore {
 
     const activeAds = this.getActiveAdsForStay(stay.id);
 
+    const hostFollowerCount = hostEmail
+      ? this.getAuthoritativeFollowerCount(hostEmail)
+      : stay.hostFollowerCount || 0;
+    const isLikedByViewer = viewerUser
+      ? this.isUserLikingTarget(viewerUser.email, 'listing', stay.id)
+      : false;
+    const isFollowingHost = viewerUser && hostEmail
+      ? this.isUserFollowingOwner(viewerUser.email, hostEmail)
+      : false;
+
     const baseHydrated: Stay = {
       ...stay,
+      hostFollowerCount,
+      isLikedByViewer,
+      isFollowingHost,
       videoUrl: resolvedVideoUrl,
       videoMediaId: asset?.id || stay.videoMediaId || null,
       videoAsset: asset,
@@ -15091,31 +16886,23 @@ class DatabaseStore {
         const linkedStayId = p.stayId || p.listing_id;
         if (!linkedStayId) return true;
         const stay = this.data.stays.find(s => s.id === linkedStayId);
-        if (!stay || !this.isStayApprovedPublic(stay)) {
-          return false;
-        }
-        if (stay.isPlusVVVIP && !canSeePlus) {
-          return false;
-        }
-        if (stay.ownerEmail) {
-          const plan = this.getHostPlan(stay.ownerEmail);
-          if (plan.status !== 'active' || (plan.expiresAt > 0 && plan.expiresAt <= now)) {
-            return false;
-          }
-        }
-        return true;
+        return Boolean(stay && canonicalIsStayApprovedPublic(stay));
       })
       .map(p => {
         const linkedStayId = p.stayId || p.listing_id;
         const stats = this.data.short_analytics?.[p.id];
         const activeAds = linkedStayId ? this.getActiveAdsForStay(linkedStayId) : [];
+        const hostEmail = p.host_id || p.ownerEmail;
+        const viewerEmail = params?.viewerUser?.email;
         return {
           ...p,
           stayId: linkedStayId,
           listing_id: linkedStayId,
-          host_id: p.host_id || p.ownerEmail,
+          host_id: hostEmail,
           listingUnavailable: false,
           activeAds,
+          isLikedByViewer: viewerEmail ? this.isUserLikingTarget(viewerEmail, 'short', p.id) : false,
+          isFollowingHost: viewerEmail && hostEmail ? this.isUserFollowingOwner(viewerEmail, hostEmail) : false,
           plays: stats?.plays || p.plays || 0,
           replays: stats?.replays || p.replays || 0,
           actionClicks: stats
@@ -15999,6 +17786,99 @@ class DatabaseStore {
       };
     }
     this.save();
+  }
+
+  // --- Global Persistent Translation Cache (keyed by sha256(text) + language) ---
+  public getTranslationCacheAdapter(): TranslationCacheAdapter {
+    if (!this.data.translationCache) this.data.translationCache = {};
+    return {
+      get: (cacheKey: string) => {
+        const hit = this.data.translationCache?.[cacheKey];
+        if (!hit) return null;
+        hit.lastUsedAt = Date.now();
+        return hit.value;
+      },
+      set: (cacheKey: string, value: string, meta: { language: string; sourceHash: string }) => {
+        if (!this.data.translationCache) this.data.translationCache = {};
+        const now = Date.now();
+        this.data.translationCache[cacheKey] = {
+          value,
+          sourceHash: meta.sourceHash,
+          language: meta.language,
+          updatedAt: now,
+          lastUsedAt: now,
+        };
+        this.save();
+      },
+      onRepeatedFailure: info => {
+        this.notifyTranslationOutage({
+          language: info.language,
+          error: info.error,
+          requestId: info.requestId,
+        });
+      },
+    };
+  }
+
+  public notifyTranslationOutage(details: { language: string; error: string; requestId?: string }) {
+    const now = Date.now();
+    if (now - this.lastTranslationOutageAlertAt < 5 * 60 * 1000) return;
+    this.lastTranslationOutageAlertAt = now;
+    const adminEmail = this.getAdminEmail();
+    this.createNotification({
+      id: `notif_trans_out_${now}_${crypto.randomBytes(2).toString('hex')}`,
+      userEmail: adminEmail,
+      title: 'Translation Service Alert',
+      message: `Repeated translation failures detected for ${details.language}: ${details.error.slice(0, 140)}`,
+      read: false,
+      link: '/admin/system',
+      type: 'system',
+      createdAt: now,
+    });
+    this.save();
+  }
+
+  public runListingVisibilityGuard(options?: {
+    autoRepair?: boolean;
+    emitAdminAlert?: boolean;
+  }): ListingVisibilityGuardReport {
+    const report = inspectAndRepairApprovedVisibility(this.data, {
+      autoRepair: options?.autoRepair,
+    });
+    this.data.listingVisibilityGuardReport = report;
+
+    if (report.repairedCount > 0) {
+      this.invalidateFeedCache('stay');
+      this.save();
+    }
+
+    if (options?.emitAdminAlert && (report.hiddenApprovedCount > 0 || report.driftCount > 0)) {
+      const adminEmail = this.getAdminEmail();
+      const recentAlert = (this.data.notifications || []).find(
+        n =>
+          normalizeEmail(n.userEmail) === normalizeEmail(adminEmail) &&
+          n.title === 'Listing Visibility Guard Alert' &&
+          Date.now() - n.createdAt < 60 * 60 * 1000
+      );
+      if (!recentAlert) {
+        this.createNotification({
+          id: `notif_vis_guard_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          userEmail: adminEmail,
+          title: 'Listing Visibility Guard Alert',
+          message:
+            report.repairedCount > 0
+              ? `Visibility guard found ${report.driftCount} approved listing issue(s) and automatically restored ${report.repairedCount} listing(s) to the public feed.`
+              : `Visibility guard detected ${report.driftCount} approved listing issue(s) (${report.hiddenApprovedCount} missing from public feed).`,
+          read: false,
+          link: '/admin/listings',
+          type: 'system',
+          createdAt: Date.now(),
+        });
+      }
+      this.save();
+    }
+
+    return report;
   }
 }
 

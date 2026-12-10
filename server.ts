@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
-import { db, getOwnerEmail, hashPassword, verifyPassword, PLANS, SESSION_IDLE_TIMEOUT_MS, ADMIN_SESSION_IDLE_TIMEOUT_MS, validatePasswordStrength } from './src/server/db';
+import { AuthError, db, getOwnerEmail, hashPassword, normalizeEmail, normalizeIdentifier, verifyPassword, PLANS, SESSION_IDLE_TIMEOUT_MS, ADMIN_SESSION_IDLE_TIMEOUT_MS, validatePasswordStrength } from './src/server/db';
 import { User, Stay, StayCategory, Booking, ChatThread, ChatMessage, PaymentRecordType, PaymentRecordMethod, ShortIntentType } from './src/types';
 import { audioLibraryService } from './src/server/services/audioLibraryService';
 import { CHUNK_UPLOADS_DIR, mediaProcessingService, VIDEOS_OUTPUT_DIR } from './src/server/services/mediaProcessingService';
@@ -13,7 +13,9 @@ import { shortJobQueue } from './src/server/services/shortJobQueue';
 import { SHORTS_TIER_CONFIG, AUDIO_UPLOAD_CONFIG } from './src/config/shortsTierConfig';
 import { apiRateLimiter, logger, opsMetrics, requestIdMiddleware, walletMutex } from './src/server/services/ops';
 import { MPESA_CONFIG, PaymentStatus, normalizePaymentStatus } from './src/shared/paymentConstants';
-import { isEnglishLanguage, resolveLanguageMeta, translateStayFieldsFree, translateTextsBatchFree } from './src/server/services/translationService';
+import { isEnglishLanguage, resolveLanguageMeta, translateStayFieldsFree, translateTextsBatch, translateTextsBatchFree } from './src/server/services/translationService';
+import { decorateStayVisibilityForViewer } from './src/server/services/listingsFeedService';
+import { ADMIN_SHARE_PERCENT, OWNER_SHARE_PERCENT } from './src/server/services/advertSplitService';
 
 dotenv.config();
 
@@ -279,6 +281,8 @@ interface RateLimitRecord {
   resetAt: number;
 }
 const loginRateLimitMap = new Map<string, RateLimitRecord>();
+const registerRateLimitMap = new Map<string, RateLimitRecord>();
+const passwordResetRateLimitMap = new Map<string, RateLimitRecord>();
 
 function checkRateLimit(
   map: Map<string, RateLimitRecord>,
@@ -831,56 +835,96 @@ app.post('/api/admin/factory-reset', async (req, res) => {
 
 // Public Authentication (Isolated Guest & Host Portals; Never allows admin or privilege-escalation fields)
 app.post('/api/auth/register', (req, res) => {
+  const reqId = (req as any).requestId;
   try {
+    const clientIp = extractClientIp(req);
+    const registerMax = Math.max(10, Number(process.env.REGISTER_RATE_LIMIT_MAX) || 30);
+    const rateCheck = checkRateLimit(registerRateLimitMap, `register_${clientIp}`, registerMax, 15 * 60 * 1000);
+    if (!rateCheck.allowed) {
+      return res.status(429).json({
+        error: `Too many sign-up attempts. Please try again in ${rateCheck.retryAfterSeconds} seconds.`,
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+      });
+    }
+
     const { portal, role, emailVerified, email, username, name, password, phone, location, referredByCode } = req.body || {};
 
     // Strict security: Public registration CANNOT set admin role, emailVerified, or register owner email!
     if (role === 'admin' || portal === 'admin' || emailVerified !== undefined) {
-      return res.status(403).json({ error: 'Admin registration or setting verification status is not permitted through public sign-up.' });
+      return res.status(403).json({
+        error: 'Admin registration or setting verification status is not permitted through public sign-up.',
+        code: 'FORBIDDEN_ROLE',
+      });
     }
     if (role !== undefined && role !== 'guest' && role !== 'owner') {
-      return res.status(403).json({ error: 'Invalid role specified for public registration.' });
+      return res.status(403).json({ error: 'Invalid role specified for public registration.', code: 'INVALID_ROLE' });
     }
 
     const ownerEmail = getOwnerEmail();
     const rawUsername = typeof username === 'string' ? username : typeof name === 'string' ? name : '';
-    const rawEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-    if (rawUsername.trim().toLowerCase() === ownerEmail || rawEmail === ownerEmail) {
-      return res.status(403).json({ error: 'This identifier is reserved and cannot be used for public sign-up.' });
+    const normEmail = typeof email === 'string' && email.trim() ? normalizeEmail(email) : '';
+    if (normEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.', code: 'INVALID_EMAIL' });
+    }
+    if (normalizeIdentifier(rawUsername) === ownerEmail || normEmail === ownerEmail) {
+      return res.status(403).json({
+        error: 'This identifier is reserved and cannot be used for public sign-up.',
+        code: 'RESERVED_IDENTIFIER',
+      });
     }
 
     const chosenPortal = portal === 'owner' || role === 'owner' ? 'owner' : 'guest';
     const rawPassword = typeof password === 'string' ? password : '';
 
-    if (!rawUsername.trim() || !rawPassword) {
-      return res.status(400).json({ error: 'Username and password are required.' });
+    if (!normalizeIdentifier(rawUsername) || !rawPassword) {
+      return res.status(400).json({ error: 'Username and password are required.', code: 'MISSING_FIELDS' });
     }
     const regPwErr = validatePasswordStrength(rawPassword);
     if (regPwErr) {
-      return res.status(400).json({ error: regPwErr });
+      return res.status(400).json({ error: regPwErr, code: 'WEAK_PASSWORD' });
     }
 
     const { user, token } = db.registerPortalUser({
       portal: chosenPortal,
       username: rawUsername,
+      email: normEmail || undefined,
       password: rawPassword,
       phone,
       location,
       referredByCode,
     });
 
-    const { passwordHash, ...safeUser } = user as any;
+    logger.info('auth_register_success', {
+      requestId: reqId,
+      userId: user.id,
+      portal: chosenPortal,
+      role: user.role,
+    });
+    const { passwordHash: _ph, ...safeUser } = user as any;
     return res.status(201).json({ user: safeUser, token });
   } catch (err: any) {
     const msg = err?.message || 'Registration failed.';
-    const status = msg.toLowerCase().includes('already') || msg.toLowerCase().includes('similar') || msg.toLowerCase().includes('taken')
-      ? 409
-      : 400;
-    return res.status(status).json({ error: msg });
+    const inferredStatus =
+      msg.toLowerCase().includes('already') ||
+      msg.toLowerCase().includes('similar') ||
+      msg.toLowerCase().includes('taken') ||
+      msg.toLowerCase().includes('stronger')
+        ? 409
+        : 400;
+    const status = err instanceof AuthError ? err.status : inferredStatus;
+    logger.warn('auth_register_failed', {
+      requestId: reqId,
+      status,
+      code: err?.code || 'REGISTER_FAILED',
+      reason: msg,
+    });
+    return res.status(status).json({ error: msg, code: err?.code });
   }
 });
 
 app.post('/api/auth/login', (req, res) => {
+  const reqId = (req as any).requestId;
   try {
     const clientIp = extractClientIp(req);
     const loginMax = Math.max(5, Number(process.env.LOGIN_RATE_LIMIT_MAX) || 30);
@@ -888,82 +932,97 @@ app.post('/api/auth/login', (req, res) => {
     if (!rateCheck.allowed) {
       return res.status(429).json({
         error: `Too many login attempts. Please try again in ${rateCheck.retryAfterSeconds} seconds.`,
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
       });
     }
 
     const { portal, username, email, password } = req.body || {};
+    const rawPassword = typeof password === 'string' ? password : password !== undefined && password !== null ? String(password) : '';
 
-    // Isolated Guest or Host portal login (trimmed case-insensitive username/email lookup + bcrypt password)
-    if (portal === 'guest' || portal === 'owner' || (username !== undefined && !email)) {
-      if (portal !== 'guest' && portal !== 'owner') {
-        return res.status(400).json({ error: 'Please choose Login to Guest or Login to Host first.' });
-      }
-      const loginIdentifier =
-        username !== undefined && String(username).trim()
-          ? String(username)
-          : String(email || '');
-      if (!loginIdentifier.trim() || !password) {
-        return res.status(400).json({ error: 'Username and password are required.' });
-      }
-
-      try {
-        const { user, token } = db.loginPortalUser({
-          portal,
-          username: loginIdentifier,
-          password: String(password),
-        });
-        loginRateLimitMap.delete(`login_${clientIp}`);
-        const { passwordHash, ...safeUser } = user as any;
-        return res.json({
-          user: safeUser,
-          token,
-          session: {
-            portal,
-            role: user.role,
-            idleTimeoutMs: user.role === 'admin' ? ADMIN_SESSION_IDLE_TIMEOUT_MS : SESSION_IDLE_TIMEOUT_MS,
-          },
-        });
-      } catch (err: any) {
-        return res.status(401).json({
-          error: err.message || 'Invalid credentials.',
-          failedAttempts: err.failedAttempts || 1,
-          showRecovery: Boolean(err.showRecovery),
-        });
-      }
+    const isPortalAttempt = portal === 'guest' || portal === 'owner' || (username !== undefined && !email);
+    if (isPortalAttempt && portal !== 'guest' && portal !== 'owner') {
+      return res.status(400).json({ error: 'Please choose Login to Guest or Login to Host first.', code: 'MISSING_PORTAL' });
     }
 
-    // Unified email + password login (supports verified admin, host, and guest accounts via main auth flow)
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required.' });
-    }
-    const cleanEmail = String(email).trim().toLowerCase();
-    const user = db.findUserByEmail(cleanEmail) as any;
-    if (!user || !verifyPassword(String(password), user.passwordHash)) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
-    }
-    if (user.isSuspended) {
-      return res.status(403).json({ error: 'Account is suspended.' });
-    }
-    if (user.role === 'admin' && user.emailVerified !== true) {
-      return res.status(403).json({ error: 'Administrator email must be verified before signing in.' });
-    }
-    db.upgradeLegacyPasswordHashIfNeeded(user, String(password));
+    const identifier = isPortalAttempt
+      ? (username !== undefined && String(username).trim() ? String(username) : String(email || ''))
+      : String(email || '');
 
-    loginRateLimitMap.delete(`login_${clientIp}`);
-    const sessionPortal = user.role === 'admin' ? 'admin' : user.role === 'owner' ? 'owner' : 'guest';
-    const session = db.createAuthSession(user, sessionPortal);
-    const { passwordHash, ...safeUser } = user;
-    return res.json({
-      user: safeUser,
-      token: session.token,
-      session: {
+    if (!normalizeIdentifier(identifier) || !rawPassword) {
+      return res.status(400).json({
+        error: isPortalAttempt ? 'Username and password are required.' : 'Email and password are required.',
+        code: 'MISSING_CREDENTIALS',
+      });
+    }
+
+    const loginScope: 'guest' | 'owner' | 'email' =
+      portal === 'owner' ? 'owner' : portal === 'guest' ? 'guest' : 'email';
+
+    try {
+      const { user, token, session } = db.authenticateAccount({
+        portal: loginScope,
+        identifier,
+        password: rawPassword,
+      });
+      loginRateLimitMap.delete(`login_${clientIp}`);
+      logger.info('auth_login_success', {
+        requestId: reqId,
+        userId: user.id,
+        role: user.role,
         portal: session.portal,
-        role: session.role,
-        idleTimeoutMs: session.idleTimeoutMs || (session.role === 'admin' ? ADMIN_SESSION_IDLE_TIMEOUT_MS : SESSION_IDLE_TIMEOUT_MS),
-      },
-    });
+      });
+      const { passwordHash: _ph, ...safeUser } = user as any;
+      return res.json({
+        user: safeUser,
+        token,
+        session: {
+          portal: session.portal,
+          role: session.role,
+          idleTimeoutMs:
+            session.idleTimeoutMs ||
+            (session.role === 'admin' ? ADMIN_SESSION_IDLE_TIMEOUT_MS : SESSION_IDLE_TIMEOUT_MS),
+        },
+      });
+    } catch (err: any) {
+      const normId = normalizeIdentifier(identifier);
+      const normEmail = normalizeEmail(identifier);
+      const maybeAdminTarget =
+        normId === getOwnerEmail() || db.findUserByEmail(normEmail)?.role === 'admin';
+      if (maybeAdminTarget) {
+        try {
+          db.createAuditLog({
+            id: `aud_admin_fail_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            action: 'admin_login_failed',
+            actorEmail: normEmail || 'unknown',
+            target: normEmail || normId,
+            details: `Failed administrator login attempt (${err?.code || 'INVALID_CREDENTIALS'}) [req:${reqId || '-'}]`,
+            createdAt: Date.now(),
+          });
+        } catch {
+          // Do not mask primary auth response if audit write fails
+        }
+      }
+      logger.warn('auth_login_failed', {
+        requestId: reqId,
+        portal: loginScope,
+        status: err?.status || 401,
+        code: err?.code || 'INVALID_CREDENTIALS',
+      });
+      const status = err instanceof AuthError ? err.status : 401;
+      return res.status(status).json({
+        error: err?.message || 'Username and password did not match.',
+        code: err?.code || 'INVALID_CREDENTIALS',
+        failedAttempts: err?.failedAttempts,
+        showRecovery: Boolean(err?.showRecovery),
+        requireReset: Boolean(err?.requireReset),
+        resetPortal: err?.resetPortal,
+        retryAfterSeconds: err?.retryAfterSeconds,
+      });
+    }
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Server error' });
+    logger.error('auth_login_server_error', { requestId: reqId, error: err?.message });
+    return res.status(500).json({ error: 'Sign-in service error. Please try again.', code: 'SERVER_ERROR' });
   }
 });
 
@@ -1013,6 +1072,73 @@ app.post('/api/auth/recovery', (req, res) => {
       ? 409
       : 400;
     return res.status(status).json({ error: msg });
+  }
+});
+
+// Secure one-time expiring password reset endpoints (for reset-required / admin-assisted resets)
+app.post('/api/auth/password-reset/request', (req, res) => {
+  const reqId = (req as any).requestId;
+  try {
+    const clientIp = extractClientIp(req);
+    const resetMax = Math.max(5, Number(process.env.RESET_RATE_LIMIT_MAX) || 20);
+    const rateCheck = checkRateLimit(passwordResetRateLimitMap, `pwreset_${clientIp}`, resetMax, 15 * 60 * 1000);
+    if (!rateCheck.allowed) {
+      return res.status(429).json({
+        error: `Too many password reset requests. Please try again in ${rateCheck.retryAfterSeconds} seconds.`,
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+      });
+    }
+    const { identifier, portal } = req.body || {};
+    if (!normalizeIdentifier(String(identifier || ''))) {
+      return res.status(400).json({ error: 'Username or email is required.', code: 'MISSING_IDENTIFIER' });
+    }
+    const result = db.requestPasswordReset({
+      identifier: String(identifier),
+      portal: portal === 'owner' ? 'owner' : portal === 'guest' ? 'guest' : 'email',
+    });
+    logger.info('auth_password_reset_requested', {
+      requestId: reqId,
+      requiresResetFlow: result.requiresResetFlow,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    const status = err instanceof AuthError ? err.status : 400;
+    return res.status(status).json({ error: err?.message || 'Could not initiate password reset.', code: err?.code });
+  }
+});
+
+app.post('/api/auth/password-reset/confirm', (req, res) => {
+  const reqId = (req as any).requestId;
+  try {
+    const { token, newPassword } = req.body || {};
+    const rawPw = typeof newPassword === 'string' ? newPassword : String(newPassword ?? '');
+    if (!token || !rawPw) {
+      return res.status(400).json({ error: 'Reset token and new password are required.', code: 'MISSING_RESET_FIELDS' });
+    }
+    const pwErr = validatePasswordStrength(rawPw);
+    if (pwErr) {
+      return res.status(400).json({ error: pwErr, code: 'WEAK_PASSWORD' });
+    }
+    const result = db.confirmPasswordReset({
+      token: String(token),
+      newPassword: rawPw,
+    });
+    logger.info('auth_password_reset_confirmed', {
+      requestId: reqId,
+      userId: result.user.id,
+      role: result.user.role,
+    });
+    const { passwordHash: _ph, ...safeUser } = result.user as any;
+    return res.json({ user: safeUser, token: result.token, message: result.message });
+  } catch (err: any) {
+    const status = err instanceof AuthError ? err.status : 400;
+    logger.warn('auth_password_reset_failed', {
+      requestId: reqId,
+      status,
+      code: err?.code || 'RESET_FAILED',
+    });
+    return res.status(status).json({ error: err?.message || 'Password reset failed.', code: err?.code });
   }
 });
 
@@ -1087,19 +1213,64 @@ app.patch('/api/auth/profile', (req, res) => {
   ) {
     return res.status(403).json({ error: 'Restricted account fields cannot be modified through profile updates.' });
   }
-  const { name, phone, location, bio, languages, photos, videos } = body;
+  const { name, phone, location, bio, languages, preferredLanguage, photos, videos } = body;
   const updated = db.updatePublicUserProfile(user.email, {
     name,
     phone,
     location,
     bio,
     languages,
+    preferredLanguage,
     photos,
     videos,
   }) as any;
   if (!updated) return res.status(404).json({ error: 'User not found' });
   const { passwordHash, ...safeUser } = updated;
   return res.json({ user: safeUser });
+});
+
+app.put('/api/preferences/language', (req, res) => {
+  const user = getAuthUser(req);
+  const rawLang = String(req.body?.language || req.body?.preferredLanguage || '').trim();
+  if (!rawLang || rawLang.length > 40) {
+    return res.status(400).json({ error: 'Please specify a valid language.' });
+  }
+  const meta = resolveLanguageMeta(rawLang);
+  if (user) {
+    const updated = db.updateUserLanguagePreference(user.email, meta.canonical);
+    return res.json({
+      language: updated?.preferredLanguage || meta.canonical,
+      rtl: Boolean(meta.rtl),
+      savedToAccount: true,
+    });
+  }
+  return res.json({
+    language: meta.canonical,
+    rtl: Boolean(meta.rtl),
+    savedToAccount: false,
+  });
+});
+
+app.patch('/api/preferences/language', (req, res) => {
+  const user = getAuthUser(req);
+  const rawLang = String(req.body?.language || req.body?.preferredLanguage || '').trim();
+  if (!rawLang || rawLang.length > 40) {
+    return res.status(400).json({ error: 'Please specify a valid language.' });
+  }
+  const meta = resolveLanguageMeta(rawLang);
+  if (user) {
+    const updated = db.updateUserLanguagePreference(user.email, meta.canonical);
+    return res.json({
+      language: updated?.preferredLanguage || meta.canonical,
+      rtl: Boolean(meta.rtl),
+      savedToAccount: true,
+    });
+  }
+  return res.json({
+    language: meta.canonical,
+    rtl: Boolean(meta.rtl),
+    savedToAccount: false,
+  });
 });
 
 // Change Password Endpoint
@@ -1200,6 +1371,9 @@ app.get('/api/stays', (req, res) => {
 app.get('/api/stays/my-submissions', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  if (user.role !== 'owner' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Host or Admin account required to view host submissions.' });
+  }
   const stays = db.getMyStays(user.email);
   return res.json({ stays });
 });
@@ -1301,57 +1475,82 @@ app.get('/api/stays/check-live/:id', (req, res) => {
   return res.json(status);
 });
 
+function extractViewSessionId(req: express.Request): string {
+  const explicit =
+    (req.body && typeof req.body.sessionId === 'string' && req.body.sessionId.trim()) ||
+    (typeof req.headers['x-view-session'] === 'string' && req.headers['x-view-session'].trim()) ||
+    (typeof req.headers['x-client-session'] === 'string' && req.headers['x-client-session'].trim());
+  if (explicit) return explicit.slice(0, 80);
+  const rawIp = String(req.ip || req.headers['x-forwarded-for'] || 'unknown');
+  const rawUa = String(req.headers['user-agent'] || 'airbus-client');
+  return 'anon_' + crypto.createHash('sha256').update(`${rawIp}|${rawUa}`).digest('hex').slice(0, 20);
+}
+
 app.get('/api/stays/:id', (req, res) => {
   const viewerUser = getAuthUser(req);
   const rawStay = db.getRaw().stays.find(s => s.id === req.params.id);
   if (!rawStay) {
     return res.status(404).json({ error: 'Stay not found' });
   }
+  const isOwnerOrAdmin = Boolean(
+    viewerUser &&
+      (viewerUser.role === 'admin' ||
+        (rawStay.ownerEmail && viewerUser.email.toLowerCase() === rawStay.ownerEmail.toLowerCase()))
+  );
+  if (!isOwnerOrAdmin && !db.isStayApprovedPublic(rawStay)) {
+    return res.status(404).json({ error: 'This listing is currently unavailable.' });
+  }
+  try {
+    db.recordTargetView('listing', req.params.id, viewerUser?.email, extractViewSessionId(req), viewerUser);
+  } catch {
+    // Non-fatal on stay detail load
+  }
   const stay = db.getStayById(req.params.id, viewerUser);
   if (!stay) {
     return res.status(404).json({ error: 'Stay not found' });
   }
-  const isOwnerOrAdmin = Boolean(
-    viewerUser &&
-      (viewerUser.role === 'admin' ||
-        (stay.ownerEmail && viewerUser.email.toLowerCase() === stay.ownerEmail.toLowerCase()))
-  );
-  if (!isOwnerOrAdmin) {
-    const isLiveStatus = stay.status === 'live' || stay.status === 'PUBLISHED';
-    const isPublishedState = !stay.publishState || stay.publishState === 'PUBLISHED';
-    const isApproved =
-      stay.moderationState
-        ? stay.moderationState === 'APPROVED' && isLiveStatus && isPublishedState
-        : isLiveStatus && isPublishedState && stay.isApprovedByAdmin !== false;
-    if (!isApproved || stay.isDelisted || stay.ownerSubscriptionExpired) {
-      return res.status(404).json({ error: 'This listing is currently unavailable.' });
-    }
-  }
-  db.incrementStayViews(req.params.id);
   return res.json({ stay });
 });
 
-// View count increment
+// View count increment (deduplicated per user/session per 24h; skips owner views)
 app.post('/api/stays/:id/view', (req, res) => {
-  db.incrementStayViews(req.params.id);
-  const stay = db.getStayById(req.params.id);
-  return res.json({ views: stay?.views || 0 });
+  const user = getAuthUser(req);
+  try {
+    const out = db.recordTargetView('listing', req.params.id, user?.email, extractViewSessionId(req), user);
+    return res.json({
+      views: out.viewsCount,
+      viewsCount: out.viewsCount,
+      recorded: out.recorded,
+      skippedOwner: Boolean(out.skippedOwner),
+      deduplicated: Boolean(out.deduplicated),
+    });
+  } catch (err: any) {
+    return res.status(err.status || 404).json({ error: err.message || 'Listing not found.' });
+  }
 });
 
-// Like toggle
+// Like toggle (requires login; unique per user + target)
 app.post('/api/stays/:id/like', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Please sign in to like this video tour.' });
-  const result = db.toggleLikeStay(req.params.id, user.email);
-  return res.json(result);
+  try {
+    const result = db.toggleLikeTarget(user.email, 'listing', req.params.id, { action: req.body?.action }, user);
+    return res.json({ likesCount: result.likesCount, isLiked: result.isLiked });
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Could not toggle like.' });
+  }
 });
 
-// Follow host toggle
+// Follow host toggle (requires login; rejects self-follow)
 app.post('/api/hosts/:email/follow', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Please sign in to follow this host.' });
-  const result = db.toggleFollowHost(req.params.email, user.email);
-  return res.json(result);
+  try {
+    const result = db.toggleFollowTarget(user.email, req.params.email, { action: req.body?.action });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Could not update follow status.' });
+  }
 });
 
 // Comments & Nested Replies
@@ -1556,8 +1755,13 @@ app.post('/api/stays/:id/translate', async (req, res) => {
   }
 });
 
-// Global free-forever batch text translation for all cards, ads, reviews, comments & UI strings
+// Global batch text translation for all visible cards, ads, reviews, comments & UI strings with persistent DB hash cache
 app.post('/api/translate/batch', async (req, res) => {
+  const user = getAuthUser(req, { touch: false });
+  const rl = apiRateLimiter.check(`translate:${user?.email?.toLowerCase() || req.ip || 'anon'}`, 160, 60_000);
+  if (!rl.allowed) {
+    return res.status(429).json({ error: `Translation rate limit exceeded. Try again in ${rl.retryAfterSec}s.` });
+  }
   try {
     const targetLanguage = String(req.body?.targetLanguage || '').trim();
     if (!targetLanguage || targetLanguage.length > 80) {
@@ -1569,10 +1773,30 @@ app.post('/api/translate/batch', async (req, res) => {
       .map((t: string) => t.slice(0, 2000))
       .slice(0, 150);
 
-    const outcome = await translateTextsBatchFree(texts, targetLanguage);
+    const protectedTokens = Array.isArray(req.body?.protectedTokens)
+      ? req.body.protectedTokens.filter((t: unknown) => typeof t === 'string').slice(0, 60)
+      : [];
+
+    const allowTestFailFlag =
+      process.env.AIRBUS_TEST_NO_LISTEN === '1' || process.env.NODE_ENV === 'test';
+    const forceExternalFail = Boolean(
+      allowTestFailFlag && (req.body?.simulateFailure || req.headers['x-test-fail-translate'] === '1')
+    );
+
+    const outcome = await translateTextsBatch({
+      texts,
+      targetLanguage,
+      protectedTokens,
+      requestId: (req as any).requestId,
+      cache: db.getTranslationCacheAdapter(),
+      forceExternalFail,
+    });
     return res.json(outcome);
   } catch (err: any) {
-    console.warn('airbus.ai batch translate error:', err);
+    logger.warn('translation_batch_route_error', {
+      requestId: (req as any).requestId,
+      error: err?.message || 'translate error',
+    });
     return res.status(500).json({ error: 'Failed to translate texts. Please try again.' });
   }
 });
@@ -2245,16 +2469,17 @@ app.post('/api/bookings', (req, res) => {
     depositAcknowledged,
     depositAmount,
   } = req.body;
-  const stay = db.getStayById(stayId);
+  const stay = db.getStayById(stayId, user, true);
   if (!stay) return res.status(404).json({ error: 'Stay not found' });
+  if (!db.isStayApprovedPublic(stay)) {
+    return res.status(404).json({ error: 'This listing is currently unavailable.' });
+  }
 
-  // Disallow booking if owner subscription is expired
-  if (stay.ownerEmail) {
-    const plan = db.getHostPlan(stay.ownerEmail);
-    const isPlanActive = plan.status === 'active' && plan.expiresAt > Date.now();
-    if (!isPlanActive) {
-      return res.status(403).json({ error: 'This listing is temporarily unavailable.' });
-    }
+  const isBookingOwnerOrAdmin =
+    user.role === 'admin' ||
+    (stay.ownerEmail && stay.ownerEmail.toLowerCase() === user.email.toLowerCase());
+  if (stay.isPlusVVVIP && !isBookingOwnerOrAdmin && !db.isActivePlusMember(user)) {
+    return res.status(403).json({ error: 'AirBus Plus VVVIP membership is required to book this listing.' });
   }
 
   if (!checkIn || !checkOut || checkOut <= checkIn) {
@@ -2484,6 +2709,9 @@ app.post('/api/reviews', (req, res) => {
 app.get('/api/host/plan', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Not authenticated' });
+  if (user.role !== 'owner' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Host or Admin account required to access hosting plans.' });
+  }
   const plan = db.getHostPlan(user.email);
   const wallet = db.getWallet(user.email);
   return res.json({ plan, wallet, availablePlans: PLANS });
@@ -2904,8 +3132,26 @@ app.post('/api/owners/:id/follow', (req, res) => {
   const ownerId = req.params.id;
   if (!ownerId) return res.status(400).json({ error: 'Owner ID is required.' });
 
-  const result = db.toggleFollow(user.email, ownerId);
-  return res.json(result);
+  try {
+    const result = db.toggleFollowTarget(user.email, ownerId, { action: req.body?.action });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Could not update follow status.' });
+  }
+});
+
+app.get('/api/owners/:id/followers', (req, res) => {
+  const ownerId = req.params.id;
+  if (!ownerId) return res.status(400).json({ error: 'Owner ID is required.' });
+  const data = db.getHostFollowers(ownerId);
+  return res.json(data);
+});
+
+app.get('/api/users/me/following', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Not authenticated' });
+  const data = db.getUserFollowing(user.email);
+  return res.json(data);
 });
 
 app.post('/api/listings/:id/like', (req, res) => {
@@ -2913,23 +3159,22 @@ app.post('/api/listings/:id/like', (req, res) => {
   if (!user) return res.status(401).json({ error: 'Please sign in to like this stay.' });
 
   try {
-    const result = db.toggleListingLike(user.email, req.params.id);
+    const result = db.toggleLikeTarget(user.email, 'listing', req.params.id, { action: req.body?.action }, user);
     return res.json(result);
   } catch (err: any) {
-    return res.status(404).json({ error: err.message || 'Listing not found.' });
+    return res.status(err.status || 404).json({ error: err.message || 'Listing not found.' });
   }
 });
 
 app.post('/api/listings/:id/view', (req, res) => {
   const user = getAuthUser(req);
-  const { sessionId } = req.body;
-  const ipSession = sessionId || req.ip || ('sess_' + Math.random().toString(36).substring(2, 8));
+  const ipSession = extractViewSessionId(req);
 
   try {
-    const result = db.recordListingView(req.params.id, user?.email, ipSession);
+    const result = db.recordTargetView('listing', req.params.id, user?.email, ipSession, user);
     return res.json(result);
   } catch (err: any) {
-    return res.status(404).json({ error: err.message || 'Listing not found.' });
+    return res.status(err.status || 404).json({ error: err.message || 'Listing not found.' });
   }
 });
 
@@ -3358,6 +3603,48 @@ app.post('/api/admin/wallet/special-refund', async (req, res) => {
   }
 });
 
+app.get('/api/admin/finance/advert-revenue', adminRateLimitMiddleware, requireAdmin, (req, res) => {
+  const period = typeof req.query.period === 'string' ? (req.query.period as any) : 'all';
+  return res.json(db.getAdvertRevenueReport({ period }));
+});
+
+app.post('/api/admin/finance/advert-reconciliation', adminRateLimitMiddleware, requireAdmin, (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  const result = db.reconcileAdvertPayments(user.email);
+  return res.json(result);
+});
+
+app.post('/api/admin/engagement/reconcile', adminRateLimitMiddleware, requireAdmin, (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  const report = db.reconcileEngagementCounts({
+    autoRepair: req.body?.autoRepair !== false,
+    actorEmail: user.email,
+  });
+  return res.json(report);
+});
+
+app.post('/api/admin/ads/:id/refund', adminRateLimitMiddleware, requireAdmin, async (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  const existing = db.getAdRequests().find(a => a.id === req.params.id);
+  if (!existing) {
+    return res.status(404).json({ error: 'Advert not found.' });
+  }
+  const advEmail = (existing.advertiserEmail || existing.hostEmail || '').toLowerCase().trim();
+  const ownerEmail = (existing.ownerId || '').toLowerCase().trim();
+  const locks = Array.from(new Set([advEmail, ownerEmail, MPESA_CONFIG.ADMIN_WALLET_ID].filter(Boolean))).sort();
+  try {
+    const out = await walletMutex.withWalletLock(locks, () =>
+      db.refundAdRequest(req.params.id, user.email, req.body?.reason)
+    );
+    return res.json(out);
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Could not refund advert.' });
+  }
+});
+
 app.get('/api/geocode', async (req, res) => {
   try {
     const query = typeof req.query.q === 'string' ? req.query.q : '';
@@ -3479,6 +3766,73 @@ app.post('/api/admin/users/:email/verify', (req, res) => {
     createdAt: Date.now(),
   });
   return res.json({ user: targetUser });
+});
+
+// Admin Auth Consistency Inspection, Repair, & Support Reset Token Generation
+app.get('/api/admin/auth/consistency', (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  const report = db.runAuthConsistencyCheck({ emitAdminAlert: false });
+  return res.json({ report });
+});
+
+app.post('/api/admin/auth/consistency/repair', (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  const dryRun = Boolean(req.body?.dryRun);
+  const report = db.repairAuthAccounts({ dryRun });
+  if (!dryRun) {
+    db.createAuditLog({
+      id: `aud_auth_repair_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      action: 'admin_auth_consistency_repair',
+      actorEmail: user.email,
+      details: `Auth repair run: checked=${report.checkedUsers}, fixedIds=${report.fixedIdentifiers}, orphanCreds=${report.removedOrphanCredentials}, syncedHashes=${report.synchronizedHashes}, flaggedReset=${report.flaggedForReset}`,
+      createdAt: Date.now(),
+    });
+  }
+  return res.json({ report });
+});
+
+// Admin Listing Visibility Enforcement Guard (inspects & auto-repairs approved stays missing from public feed)
+app.get('/api/admin/listings/visibility-guard', (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  const report = db.runListingVisibilityGuard({ autoRepair: false, emitAdminAlert: false });
+  return res.json({ report });
+});
+
+app.post('/api/admin/listings/visibility-guard/repair', (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  const report = db.runListingVisibilityGuard({ autoRepair: true, emitAdminAlert: false });
+  db.createAuditLog({
+    id: `aud_vis_guard_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    action: 'admin_listing_visibility_guard_repair',
+    actorEmail: user.email,
+    details: `Visibility guard ran: approved=${report.approvedStays}, visible=${report.visibleInPublicFeed}, drift=${report.driftCount}, repaired=${report.repairedCount}, hiddenAfter=${report.hiddenApprovedCount}`,
+    createdAt: Date.now(),
+  });
+  return res.json({ report });
+});
+
+app.post('/api/admin/users/:email/reset-token', (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  try {
+    const targetEmail = decodeURIComponent(req.params.email);
+    const out = db.requestPasswordReset({ identifier: targetEmail, adminInitiated: true });
+    db.createAuditLog({
+      id: `aud_reset_tok_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      action: 'admin_issue_reset_token',
+      actorEmail: user.email,
+      target: targetEmail,
+      details: `Issued 15-minute one-time password reset token for ${targetEmail}.`,
+      createdAt: Date.now(),
+    });
+    return res.json(out);
+  } catch (err: any) {
+    return res.status(err instanceof AuthError ? err.status : 400).json({ error: err?.message || 'Could not issue reset token.' });
+  }
 });
 
 // Admin Dormant Owners & Delisting
@@ -3970,6 +4324,10 @@ app.get('/api/wallet/stream', (req, res) => {
     }
   });
 
+  const unsubscribeEngagement = db.subscribeEngagementUpdates(evt => {
+    res.write(`event: engagement_update\ndata: ${JSON.stringify(evt)}\n\n`);
+  });
+
   const keepalive = setInterval(() => {
     const check = db.getSessionState(token, { touch: false });
     if (!check.user) {
@@ -3978,6 +4336,7 @@ app.get('/api/wallet/stream', (req, res) => {
       unsubscribeWallet();
       unsubscribePayment();
       unsubscribeActivity();
+      unsubscribeEngagement();
       res.end();
       return;
     }
@@ -3989,6 +4348,7 @@ app.get('/api/wallet/stream', (req, res) => {
     unsubscribeWallet();
     unsubscribePayment();
     unsubscribeActivity();
+    unsubscribeEngagement();
   });
 });
 
@@ -4214,9 +4574,16 @@ app.post('/api/posts/:id/moderate', adminRateLimitMiddleware, requireAdmin, (req
 });
 
 app.post('/api/posts/:id/view', (req, res) => {
-  const viewer = req.ip || req.headers['x-forwarded-for'] || 'anonymous';
-  const recorded = db.recordViewEvent(req.params.id, String(viewer));
-  return res.json({ recorded });
+  const user = getAuthUser(req);
+  const post = db.getPostById(req.params.id);
+  if (!post) return res.status(404).json({ error: 'Post not found.' });
+  try {
+    const tType = post.type === 'short' ? 'short' : 'post';
+    const out = db.recordTargetView(tType, req.params.id, user?.email, extractViewSessionId(req), user);
+    return res.json(out);
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Could not record view.' });
+  }
 });
 
 app.patch('/api/posts/:id', (req, res) => {
@@ -4259,10 +4626,10 @@ app.post('/api/posts/:id/like', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Sign in to like this Short.' });
   try {
-    const result = db.toggleLikePost(req.params.id, user.email);
+    const result = db.toggleLikePost(req.params.id, user.email, user);
     return res.json(result);
   } catch (err: any) {
-    return res.status(400).json({ error: err.message });
+    return res.status(err.status || 400).json({ error: err.message });
   }
 });
 
@@ -4623,10 +4990,16 @@ app.post('/api/ads', async (req, res) => {
     return res.status(400).json({ error: 'Listing selection and advert headline title are required.' });
   }
 
-  // Instant atomic advert billing: debits advertiser's personal wallet & credits Admin Wallet immediately without admin approval
+  // Instant atomic advert billing: debits advertiser's personal wallet & splits 50% Admin / 50% Listing Owner
   const idemKey = (req.headers['idempotency-key'] as string) || req.body?.idempotencyKey;
+  const rawStay = db.getRaw().stays.find(s => s.id === String(stayId));
+  const ownerLock = rawStay?.ownerEmail ? rawStay.ownerEmail.toLowerCase().trim() : '';
+  const lockList = Array.from(
+    new Set([user.email.toLowerCase().trim(), ownerLock, MPESA_CONFIG.ADMIN_WALLET_ID].filter(Boolean))
+  ).sort();
+
   try {
-    const out = await walletMutex.withWalletLock([user.email, MPESA_CONFIG.ADMIN_WALLET_ID], () =>
+    const out = await walletMutex.withWalletLock(lockList, () =>
       db.runWithIdempotency(
         idemKey,
         () => {
@@ -4641,19 +5014,29 @@ app.post('/api/ads', async (req, res) => {
             tag: tag ? String(tag) : undefined,
             days: Number(days) || 3,
             extensionOfAdId: extensionOfAdId ? String(extensionOfAdId) : undefined,
+            idempotencyKey: idemKey ? String(idemKey) : undefined,
           });
           return {
             ad: result.ad,
             walletBalance: result.walletBalance,
-            message: `Advert paid (KES ${result.ad.totalAmount.toLocaleString()}) and activated on listing footer & related Shorts for ${result.ad.days} day(s).`,
+            ownerWalletBalance: result.ownerWalletBalance,
+            adminWalletBalance: result.adminWalletBalance,
+            split: result.split,
+            message: `Advert fee KES ${result.split.fee.toLocaleString()} paid (${OWNER_SHARE_PERCENT}% KES ${result.split.ownerShare.toLocaleString()} to listing owner, ${ADMIN_SHARE_PERCENT}% KES ${result.split.adminShare.toLocaleString()} to Admin) and activated for ${result.ad.days} day(s).`,
           };
         },
         201
       )
     );
-    return res.status(out.status || 201).json(out.response);
+    return res.status(out.deduplicated ? 200 : out.status || 201).json(out.response);
   } catch (err: any) {
-    return res.status(400).json({ error: err.message });
+    return res.status(err.status || 400).json({
+      error: err.message,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.required !== undefined ? { required: err.required } : {}),
+      ...(err.available !== undefined ? { available: err.available } : {}),
+      ...(err.shortfall !== undefined ? { shortfall: err.shortfall } : {}),
+    });
   }
 });
 
@@ -4664,10 +5047,13 @@ app.post('/api/ads/:id/approve', adminRateLimitMiddleware, requireAdmin, async (
   if (!existing) {
     return res.status(404).json({ error: 'Ad request not found.' });
   }
-  const lockOwner = existing.hostEmail || existing.advertiserEmail || user.email;
+  const stay = db.getRaw().stays.find(s => s.id === (existing.carrier_listing_id || existing.stayId || existing.listingId));
+  const advEmail = (existing.advertiserEmail || existing.hostEmail || user.email).toLowerCase().trim();
+  const ownerEmail = (stay?.ownerEmail || '').toLowerCase().trim();
+  const lockList = Array.from(new Set([advEmail, ownerEmail, MPESA_CONFIG.ADMIN_WALLET_ID].filter(Boolean))).sort();
   const idemKey = (req.headers['idempotency-key'] as string) || req.body?.idempotencyKey;
   try {
-    const out = await walletMutex.withWalletLock(lockOwner, () =>
+    const out = await walletMutex.withWalletLock(lockList, () =>
       db.runWithIdempotency(idemKey, () => {
         const result = db.approveAdRequest(req.params.id, user.email);
         if (!result) throw new Error('Ad request not found.');
@@ -4676,7 +5062,7 @@ app.post('/api/ads/:id/approve', adminRateLimitMiddleware, requireAdmin, async (
     );
     return res.status(200).json(out.response);
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Could not approve advert.' });
+    return res.status(err.status || 400).json({ error: err.message || 'Could not approve advert.' });
   }
 });
 
@@ -4815,11 +5201,20 @@ app.get('/api/realtime/feed', (req, res) => {
 
   const unsubscribe = db.subscribeFeedUpdates(evt => {
     const currentViewer = getAuthUser(req, { touch: false }) || viewerUser;
-    if (evt.type === 'stay' && evt.item?.isPlusVVVIP) {
+    if (evt.type === 'stay') {
+      if (!db.isStayApprovedPublic(evt.item)) return;
       const canSeePlus = Boolean(
         currentViewer && (currentViewer.role === 'admin' || db.isActivePlusMember(currentViewer))
       );
-      if (!canSeePlus) return;
+      const maskedEvt = {
+        ...evt,
+        item: decorateStayVisibilityForViewer(evt.item, {
+          viewerUser: currentViewer,
+          canSeePlus,
+        }),
+      };
+      res.write(`event: feed_update\ndata: ${JSON.stringify(maskedEvt)}\n\n`);
+      return;
     }
     res.write(`event: feed_update\ndata: ${JSON.stringify(evt)}\n\n`);
   });
@@ -4845,6 +5240,10 @@ app.get('/api/realtime/feed', (req, res) => {
     }
   });
 
+  const unsubscribeEngagement = db.subscribeEngagementUpdates(evt => {
+    res.write(`event: engagement_update\ndata: ${JSON.stringify(evt)}\n\n`);
+  });
+
   const keepalive = setInterval(() => {
     res.write(': keepalive\n\n');
   }, 25000);
@@ -4854,6 +5253,7 @@ app.get('/api/realtime/feed', (req, res) => {
     unsubscribe();
     unsubscribeCounts();
     unsubscribeActivity();
+    unsubscribeEngagement();
   });
 });
 
@@ -5102,22 +5502,35 @@ app.put('/api/trip-dating/profiles/:id', (req, res) => {
 });
 
 app.post('/api/trip-dating/profiles/:id/like', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Please sign in to like Trip Dating profiles.' });
+  }
   try {
-    const user = getAuthUser(req);
-    const viewerEmail = user?.email || (req.headers['x-client-session'] as string) || 'guest@airbus.ke';
-    const result = db.toggleLikeTripDatingProfile(req.params.id, viewerEmail);
-    return res.json(result);
+    const result = db.toggleLikeTripDatingProfile(req.params.id, user.email, user);
+    return res.json({
+      ...result,
+      isLiked: result.liked,
+      likesCount: result.totalLikes,
+    });
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'Failed to like profile' });
+    return res.status(err.status || 400).json({ error: err.message || 'Failed to like profile' });
   }
 });
 
 app.post('/api/trip-dating/profiles/:id/view', (req, res) => {
+  const user = getAuthUser(req);
   try {
-    const views = db.incrementTripDatingProfileViews(req.params.id);
-    return res.json({ views });
+    const out = db.recordTargetView('trip_dating', req.params.id, user?.email, extractViewSessionId(req), user);
+    return res.json({
+      views: out.viewsCount,
+      viewsCount: out.viewsCount,
+      recorded: out.recorded,
+      skippedOwner: Boolean(out.skippedOwner),
+      deduplicated: Boolean(out.deduplicated),
+    });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to record view' });
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to record view' });
   }
 });
 
@@ -5616,6 +6029,59 @@ async function startServer() {
       }
     }, MPESA_CONFIG.RECONCILIATION_INTERVAL_MS);
     reconciliationScheduler.unref();
+
+    // Scheduled auth consistency & credential-link check (startup + every 15 minutes)
+    try {
+      const initialAuthReport = db.runAuthConsistencyCheck({ emitAdminAlert: true });
+      if (initialAuthReport.totalIssues > 0) {
+        logger.warn('auth_consistency_issue_detected', { ...initialAuthReport });
+      }
+    } catch (err) {
+      console.warn('Initial auth consistency check warning:', err);
+    }
+    const authConsistencyScheduler = setInterval(() => {
+      try {
+        const report = db.runAuthConsistencyCheck({ emitAdminAlert: true });
+        if (report.totalIssues > 0) {
+          logger.warn('auth_consistency_issue_detected', { ...report });
+        }
+      } catch (err) {
+        console.warn('Scheduled auth consistency check warning:', err);
+      }
+    }, 15 * 60 * 1000);
+    authConsistencyScheduler.unref();
+
+    // Scheduled approved-listing visibility enforcement guard (startup + every 5 minutes)
+    try {
+      const initialVisReport = db.runListingVisibilityGuard({ autoRepair: true, emitAdminAlert: true });
+      if (initialVisReport.driftCount > 0 || initialVisReport.hiddenApprovedCount > 0) {
+        logger.warn('listing_visibility_guard_alert', { ...initialVisReport });
+      }
+    } catch (err) {
+      console.warn('Initial listing visibility guard warning:', err);
+    }
+    const visibilityGuardScheduler = setInterval(() => {
+      try {
+        const report = db.runListingVisibilityGuard({ autoRepair: true, emitAdminAlert: true });
+        if (report.driftCount > 0 || report.hiddenApprovedCount > 0) {
+          logger.warn('listing_visibility_guard_alert', { ...report });
+        }
+      } catch (err) {
+        console.warn('Scheduled listing visibility guard warning:', err);
+      }
+    }, 5 * 60 * 1000);
+    visibilityGuardScheduler.unref();
+
+    // Scheduled engagement & advert split reconciliation (every 10 minutes)
+    const engagementAndAdvertScheduler = setInterval(() => {
+      try {
+        db.reconcileEngagementCounts({ autoRepair: true, actorEmail: 'scheduler' });
+        db.reconcileAdvertPayments('scheduler');
+      } catch (err) {
+        console.warn('Scheduled engagement/advert reconciliation warning:', err);
+      }
+    }, 10 * 60 * 1000);
+    engagementAndAdvertScheduler.unref();
 
     // Warm local audio tracks only after server is listening & Vite has settled
     setTimeout(() => {

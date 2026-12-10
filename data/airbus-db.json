@@ -15,7 +15,9 @@
       "idVerified": true,
       "isVVVIP": false,
       "createdAt": 1793282710824,
-      "emailVerified": true
+      "emailVerified": true,
+      "normalizedUsername": "sarahwanjiku",
+      "normalizedEmail": "guest@airbus.ke"
     },
     {
       "id": "u_owner",
@@ -32,7 +34,9 @@
       "idVerified": true,
       "isVVVIP": true,
       "createdAt": 1790690711009,
-      "emailVerified": true
+      "emailVerified": true,
+      "normalizedUsername": "davidmutua",
+      "normalizedEmail": "owner@airbus.ke"
     },
     {
       "id": "u_admin_master",
@@ -49,7 +53,9 @@
       "idVerified": true,
       "isVVVIP": true,
       "createdAt": 1785506711199,
-      "emailVerified": true
+      "emailVerified": true,
+      "normalizedUsername": "kamalahari",
+      "normalizedEmail": "kamalahari93@gmail.com"
     }
   ],
   "stays": [
@@ -2346,7 +2352,12 @@
       "end_at": 1796220311201,
       "amount_paid": 500,
       "amountPaid": 500,
-      "expiryNotifiedAt": 1796371815294
+      "expiryNotifiedAt": 1796371815294,
+      "carrier_listing_id": "s1",
+      "ownerId": "owner@airbus.ke",
+      "fee": 500,
+      "adminShare": 500,
+      "ownerShare": 0
     },
     {
       "id": "ad_2",
@@ -2374,7 +2385,12 @@
       "end_at": 1796306711201,
       "amount_paid": 700,
       "amountPaid": 700,
-      "expiryNotifiedAt": 1796371815294
+      "expiryNotifiedAt": 1796371815294,
+      "carrier_listing_id": "s4",
+      "ownerId": "owner@airbus.ke",
+      "fee": 700,
+      "adminShare": 700,
+      "ownerShare": 0
     },
     {
       "id": "ad_worked_example_3",
@@ -2399,7 +2415,12 @@
       "start_at": null,
       "end_at": null,
       "amount_paid": 0,
-      "amountPaid": 0
+      "amountPaid": 0,
+      "carrier_listing_id": "s1",
+      "ownerId": "owner@airbus.ke",
+      "fee": 300,
+      "adminShare": 300,
+      "ownerShare": 0
     }
   ],
   "ledgerEntries": [
@@ -3627,7 +3648,7 @@
       "normalizedUsername": "sarahwanjiku",
       "userEmail": "guest@airbus.ke",
       "userId": "u_guest",
-      "passwordHash": "legacy256$$2b$10$cJlBu/EfxEbQSk4wf4yzJ.1vIhdgIZ7/vb6ghrcmOjCfuH2g7kmsO",
+      "passwordHash": "$2b$10$8Tg4m2JgonLRIHW.SJ1jjefXAtM2tnsEDTiQlrYHqjgxnXqLtaIby",
       "passwordFingerprint": {
         "exactHash": "f12162b6bec71b6d68312e6cfddb5521c2827ed19c41559c5ccffa5863a1357d",
         "lowerHash": "2b1d67ff05fb647766bf0a039111690234bf576842f27eee674140e0cd15ef20",
@@ -3654,272 +3675,8 @@
         ]
       },
       "createdAt": 1790502650938,
-      "updatedAt": 1794732345236
-    },
-    {
-      "id": "cred_guest_u_1794732376355_cdl",
-      "portal": "guest",
-      "username": "Johndoe76180",
-      "normalizedUsername": "johndoe76180",
-      "userEmail": "johndoe76180_mwhlbggzpyi@guest.airbus.ke",
-      "userId": "u_1794732376355_cdl",
-      "passwordHash": "legacy256$$2b$10$JcYGLaVTUWanT4ncWW6iBunJxUm3wESUTWz4/0t30b4uZBiFB3PsS",
-      "passwordFingerprint": {
-        "exactHash": "59e8c1d642d2f05246a15bab55cef3a35d86436874b7a1278f3ecbe71030963d",
-        "lowerHash": "87666950530f1502faf906fe69cb7b63b6d9b9c938c1cc97217f7dda4f6ab2e2",
-        "strippedHash": "86ebef5a2f715142f22d83207f3f89cd45a590439e72310b6e00d74224546e8d",
-        "normalizedLength": 7,
-        "charClasses": "lds",
-        "shingleHashes": [
-          "05804f95d893",
-          "136933d518cb",
-          "3c03b75e2241",
-          "4234060cb78c",
-          "63b4a9eedd54",
-          "af13996ffaea",
-          "d72ae9272490",
-          "e5c20bd81643"
-        ]
-      },
-      "createdAt": 1794732376355,
-      "updatedAt": 1794732376355
-    },
-    {
-      "id": "cred_guest_u_1794732418094_xn2",
-      "portal": "guest",
-      "username": "JohnRecov17962",
-      "normalizedUsername": "johnrecov17962",
-      "userEmail": "johndoe17962_mwhlccoexcv@guest.airbus.ke",
-      "userId": "u_1794732418094_xn2",
-      "passwordHash": "legacy256$$2b$10$3fR9cjCNLRobO3UTr2BG.uTKxEghQrR5zLqSpoSxkH7uFF3Upm57e",
-      "passwordFingerprint": {
-        "exactHash": "eba285fca12e74236c3e80284ec891ff6f5ffe1548f676e7a0f4a2c7ae662106",
-        "lowerHash": "350f0577cc294fa643679aa996de078cd29cad075409c5cab85ff83c1715a97b",
-        "strippedHash": "7ce723df1236a28ceadbe6bfb1951775b4344c574ee00f601ba5aa3c1d511848",
-        "normalizedLength": 16,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "0732ce45e173",
-          "0fae78b716f7",
-          "1109baba0f72",
-          "1a830807e35d",
-          "1c50641a4646",
-          "2885a6f5f7f9",
-          "2c57393ec981",
-          "34ff7a716cc2",
-          "3cc11aece92f",
-          "700d8dc63ce2",
-          "769851ff7454",
-          "86fd4fe31fa6",
-          "8c52f610bbd7",
-          "95de2ebdcf7d",
-          "b58bf68302cb",
-          "b86831268086",
-          "b9034912c312",
-          "d9ca0620f639",
-          "e4b9db151e65",
-          "fe15d0078cc8"
-        ]
-      },
-      "createdAt": 1794732418094,
-      "updatedAt": 1794732418196
-    },
-    {
-      "id": "cred_guest_u_1794732432027_r8t",
-      "portal": "guest",
-      "username": "JohnRecov31896",
-      "normalizedUsername": "johnrecov31896",
-      "userEmail": "johndoe31896_mwhlcnff2eu@guest.airbus.ke",
-      "userId": "u_1794732432027_r8t",
-      "passwordHash": "legacy256$$2b$10$6TKZTMDMsDeO5juGDRsZF.8pDJVj1Y/Z0KuQDCYEkygIGZ5csaru2",
-      "passwordFingerprint": {
-        "exactHash": "a546401ecfff3a9961359e5ba83d912f83a4390717c993ef916eac380fdf9e84",
-        "lowerHash": "f9a64b65a278ca76bf4343b62efd1e9b90d34934283d17a5397ffd8454a8e789",
-        "strippedHash": "ffbd934fd27b8c6288b9501ebe520bca34d8bde43dbb1ff1bfb014e0abf66333",
-        "normalizedLength": 16,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "0732ce45e173",
-          "1109baba0f72",
-          "1c50641a4646",
-          "2c57393ec981",
-          "2fee130c2aca",
-          "34190c79cb7b",
-          "3d76dd72ff2c",
-          "4618f598be63",
-          "6184f3084cfd",
-          "700d8dc63ce2",
-          "82c03c5c0546",
-          "909e688859fc",
-          "914787437017",
-          "95de2ebdcf7d",
-          "b04e6ae51329",
-          "b58bf68302cb",
-          "b86831268086",
-          "ba3c7947f509",
-          "d9ca0620f639",
-          "e1a972d9edbc"
-        ]
-      },
-      "createdAt": 1794732432027,
-      "updatedAt": 1794732432126
-    },
-    {
-      "id": "cred_guest_u_1794732452431_a0i",
-      "portal": "guest",
-      "username": "JohnRecov52291",
-      "normalizedUsername": "johnrecov52291",
-      "userEmail": "johndoe52291_mwhld367nox@guest.airbus.ke",
-      "userId": "u_1794732452431_a0i",
-      "passwordHash": "legacy256$$2b$10$dF.x8Zmy11Z9rCJ1g0yJK.gBJqV.t.GYEJklDMoQtuXq8Re71Lkiu",
-      "passwordFingerprint": {
-        "exactHash": "b1f2cb88fe1e1dea914d1793fef9b910e5439286e0bc2373c232cd9314d45ad6",
-        "lowerHash": "b37672b674dfcbeb66c2df5990a37a16bfd3fc1fecf709199c54377446bd079c",
-        "strippedHash": "b3a25cd42437dafec54a30a8dffd99e84c8f64f0787f42641c07a8748425c1a9",
-        "normalizedLength": 16,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "0732ce45e173",
-          "1109baba0f72",
-          "1c50641a4646",
-          "2c57393ec981",
-          "3fd3270bce20",
-          "4bb001805d30",
-          "700d8dc63ce2",
-          "843995b0d86b",
-          "95de2ebdcf7d",
-          "b58bf68302cb",
-          "b86831268086",
-          "cd215410ed6b",
-          "d8bfe6826258",
-          "d9ca0620f639",
-          "dfc5bf89164c",
-          "e3eed4a101e6",
-          "ebc16cbfc84d",
-          "ed1707e37e0f",
-          "ef98c6debc3b",
-          "fe292be3dd55"
-        ]
-      },
-      "createdAt": 1794732452431,
-      "updatedAt": 1794732452552
-    },
-    {
-      "id": "cred_guest_u_1794732480360_aw1",
-      "portal": "guest",
-      "username": "JohnRecov80230",
-      "normalizedUsername": "johnrecov80230",
-      "userEmail": "johndoe80230_mwhldoq0rxu@guest.airbus.ke",
-      "userId": "u_1794732480360_aw1",
-      "passwordHash": "legacy256$$2b$10$SfNx4KX99sGgSa3M4xZNYeuf2Pjc8SaExtvBCbvB1urmkK5hnyT.i",
-      "passwordFingerprint": {
-        "exactHash": "4c387a3d539f262969f3b974f9e1a49406818411fc33d9fa9bd69e17c4462766",
-        "lowerHash": "ae215aa259479314bcdd0bbae5a56a415ff59f78394dc5934c094862a537c9d0",
-        "strippedHash": "9cb94b4d8363341bd03e1a19211efc72a83b60ca9780adbccadda277616c1b05",
-        "normalizedLength": 16,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "0732ce45e173",
-          "1109baba0f72",
-          "1c50641a4646",
-          "2c57393ec981",
-          "63fbcb93df2c",
-          "700d8dc63ce2",
-          "743eaa57ce8b",
-          "77964c9d4a31",
-          "95de2ebdcf7d",
-          "a8ba7409b916",
-          "a9971501436a",
-          "b1a53a188f3a",
-          "b58bf68302cb",
-          "b5e054bf543f",
-          "b86831268086",
-          "d13e74ea28f9",
-          "d832653507ad",
-          "d9ca0620f639",
-          "f2f553ef1510",
-          "fc1305508345"
-        ]
-      },
-      "createdAt": 1794732480360,
-      "updatedAt": 1794732480500
-    },
-    {
-      "id": "cred_guest_u_1794732498366_psx",
-      "portal": "guest",
-      "username": "Johndoe98247",
-      "normalizedUsername": "johndoe98247",
-      "userEmail": "johndoe98247_mwhle2m6t52@guest.airbus.ke",
-      "userId": "u_1794732498366_psx",
-      "passwordHash": "legacy256$$2b$10$eYIlunmjsn9Grk22cgIB9uLtpgxCMv.ksp4IIWApKA8BHwXufEckO",
-      "passwordFingerprint": {
-        "exactHash": "8d82b9a6af77f1a555e11a47f1626038adc32e773bc9d36ad31940c0f008fcb7",
-        "lowerHash": "e43cd09741727512630975442014ccd0c82fbc204190a9e5e335ea43810ec5ee",
-        "strippedHash": "b5d96453526b548332a6ee0cc28b2d264e7520c558c47bfd30f81211c626aa42",
-        "normalizedLength": 12,
-        "charClasses": "lds",
-        "shingleHashes": [
-          "05804f95d893",
-          "136933d518cb",
-          "276fb48376f1",
-          "3c88ca4012d6",
-          "4234060cb78c",
-          "63b4a9eedd54",
-          "7f1e64a8c597",
-          "9b39d7cd2d14",
-          "9bc9be787a09",
-          "a2de0fcd3aba",
-          "af13996ffaea",
-          "b9f2ab49c9c2",
-          "d72ae9272490",
-          "e5c20bd81643",
-          "e9b0aad0e939",
-          "ebb4b6c6c7b2"
-        ]
-      },
-      "createdAt": 1794732498366,
-      "updatedAt": 1794732498366
-    },
-    {
-      "id": "cred_guest_u_1794732513485_avs",
-      "portal": "guest",
-      "username": "JohnRecovF2C5AE",
-      "normalizedUsername": "johnrecovf2c5ae",
-      "userEmail": "johndoef2c5ae_mwhleea5o4w@guest.airbus.ke",
-      "userId": "u_1794732513485_avs",
-      "passwordHash": "legacy256$$2b$10$lnSq7k4Fl.Q2yt1swV5btuqxvGCyQsqMqu7Pdp07yNJMpOQrgle1a",
-      "passwordFingerprint": {
-        "exactHash": "0dd6a88ed42de79850b62dd873716751cde85c252a472d41d24d20d0c07bd563",
-        "lowerHash": "de956374fa4046b39b79ee6123b49c31f7be9ea1ced0dbb31e2bba8bc0e33abf",
-        "strippedHash": "fcc55ce943778cec536cb521d4bd88f3396e5c0150a3127624e26629bbeb3351",
-        "normalizedLength": 17,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "0732ce45e173",
-          "1109baba0f72",
-          "1c50641a4646",
-          "26b9db80d0a9",
-          "2c57393ec981",
-          "5766e4662a9e",
-          "604113ee2028",
-          "700d8dc63ce2",
-          "90df87b4d4da",
-          "95de2ebdcf7d",
-          "acb4351fd595",
-          "b58bf68302cb",
-          "b86831268086",
-          "b9eb63a9193d",
-          "c26c67bf0c7d",
-          "ced3597bb551",
-          "d070e3caa945",
-          "d314ed98697f",
-          "d9ca0620f639",
-          "faffe953688c",
-          "fc7ab25235e9"
-        ]
-      },
-      "createdAt": 1794732513485,
-      "updatedAt": 1794732513593
+      "updatedAt": 1796809890551,
+      "normalizedIdentifier": "sarahwanjiku"
     }
   ],
   "hostCredentials": [
@@ -3930,7 +3687,7 @@
       "normalizedUsername": "davidmutua",
       "userEmail": "owner@airbus.ke",
       "userId": "u_owner",
-      "passwordHash": "legacy256$$2b$10$gAwv0vk69ZW7xGPp5GBY9u1AfhTxTx20TEOZukGnjCZ26G.2t620W",
+      "passwordHash": "$2b$10$Qa2Rolr87tpec9tcpAWlou5nLhYLgqvVeYRVrTTxY.OzHOvnxgAhy",
       "passwordFingerprint": {
         "exactHash": "838c46a74cd059704247831e510f744f54a89234b236c3e49f9e5ffd333c2b46",
         "lowerHash": "fd3948894b4b050d87e4a1e3b797d922e840273d99091a01ea5aeba1ef9ad747",
@@ -3959,259 +3716,8 @@
         ]
       },
       "createdAt": 1787910650938,
-      "updatedAt": 1794732345236
-    },
-    {
-      "id": "cred_owner_u_1794630146335",
-      "portal": "owner",
-      "username": "E2EHost",
-      "normalizedUsername": "e2ehost",
-      "userEmail": "e2e_host_1794630146329@airbus.ke",
-      "userId": "u_1794630146335",
-      "passwordHash": "legacy256$$2b$10$dmjnbyo9Sv4V4F5XseVExequzOiHZl/IO5gwyMuXhS1sAVe26twfW",
-      "passwordFingerprint": {
-        "exactHash": "250691ff34f91b987ac9b9d386f5070969c714aa00f08ad209c7ae6ba117dbc8",
-        "lowerHash": "250691ff34f91b987ac9b9d386f5070969c714aa00f08ad209c7ae6ba117dbc8",
-        "strippedHash": "250691ff34f91b987ac9b9d386f5070969c714aa00f08ad209c7ae6ba117dbc8",
-        "normalizedLength": 10,
-        "charClasses": "ld",
-        "shingleHashes": []
-      },
-      "createdAt": 1794630146335,
-      "updatedAt": 1794732345236
-    },
-    {
-      "id": "cred_owner_u_1794630164581",
-      "portal": "owner",
-      "username": "E2EHost",
-      "normalizedUsername": "e2ehost",
-      "userEmail": "e2e_host_1794630164577@airbus.ke",
-      "userId": "u_1794630164581",
-      "passwordHash": "legacy256$$2b$10$J.YpKuplPh70b9EskrdCn.bq86wKL1d2vaPQgcmo0FyKzlhUsc39m",
-      "passwordFingerprint": {
-        "exactHash": "250691ff34f91b987ac9b9d386f5070969c714aa00f08ad209c7ae6ba117dbc8",
-        "lowerHash": "250691ff34f91b987ac9b9d386f5070969c714aa00f08ad209c7ae6ba117dbc8",
-        "strippedHash": "250691ff34f91b987ac9b9d386f5070969c714aa00f08ad209c7ae6ba117dbc8",
-        "normalizedLength": 10,
-        "charClasses": "ld",
-        "shingleHashes": []
-      },
-      "createdAt": 1794630164581,
-      "updatedAt": 1794732345236
-    },
-    {
-      "id": "cred_owner_u_1794732376412_j8y",
-      "portal": "owner",
-      "username": "HostAlpha76180",
-      "normalizedUsername": "hostalpha76180",
-      "userEmail": "hostalpha76180_mwhlbgijz0i@owner.airbus.ke",
-      "userId": "u_1794732376412_j8y",
-      "passwordHash": "legacy256$$2b$10$KNHzy16bp9oMJSnya4vN3uEcJkm1Tc.Brv9Sj4o6g150fQvve2oEu",
-      "passwordFingerprint": {
-        "exactHash": "914bf90d23e7a04a37f0aec5e1b2098c8e85f5dc35b90ec2a787368079d402b4",
-        "lowerHash": "4417bf8e27252d069c427aeabc7809b30bdf48980b7350b0721c60b8828ea9bd",
-        "strippedHash": "f992f2460d7107c8bfbf70fc66d59ace98e255d5e9d91aef1f45f8f0f7713642",
-        "normalizedLength": 11,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "106029e056c2",
-          "1281d0cef18f",
-          "2191daaf8f09",
-          "3dbb1872fa71",
-          "3fe45b1de482",
-          "434072626a97",
-          "4781b0d7b23f",
-          "755a2824491d",
-          "96aef8af3c59",
-          "b60895c3792f",
-          "bb398ca79f02",
-          "c6762dead7c4",
-          "f7c98cdd85b1"
-        ]
-      },
-      "createdAt": 1794732376412,
-      "updatedAt": 1794732376412
-    },
-    {
-      "id": "cred_owner_u_1794732418136_4uk",
-      "portal": "owner",
-      "username": "HostAlpha17962",
-      "normalizedUsername": "hostalpha17962",
-      "userEmail": "hostalpha17962_mwhlccpkoyz@owner.airbus.ke",
-      "userId": "u_1794732418136_4uk",
-      "passwordHash": "legacy256$$2b$10$hMUKWrKkK1pJGVEDyAYbk.2LJsJuNOPbL0WTKmx.OzOkDZeCk1ssC",
-      "passwordFingerprint": {
-        "exactHash": "e897f1ea0b6cb89c84a7e7791450b4138735680009a550bd3684a413dc979bfc",
-        "lowerHash": "ccaaa9e9ef06d9414662cba8535ef9e7547ee3342dbaa6416ac5268fcabfbbe7",
-        "strippedHash": "a664b6f8c65b4621e87627eb5a0760e67f609ab5c6da4bfaa9ac9ec376bab3aa",
-        "normalizedLength": 14,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "106029e056c2",
-          "1a830807e35d",
-          "34ff7a716cc2",
-          "3dbb1872fa71",
-          "434072626a97",
-          "4781b0d7b23f",
-          "4aefc1e08c01",
-          "755a2824491d",
-          "86fd4fe31fa6",
-          "8c52f610bbd7",
-          "96aef8af3c59",
-          "b60895c3792f",
-          "bb398ca79f02",
-          "c4872fddf9fb",
-          "c6762dead7c4",
-          "f7c98cdd85b1"
-        ]
-      },
-      "createdAt": 1794732418136,
-      "updatedAt": 1794732418136
-    },
-    {
-      "id": "cred_owner_u_1794732432066_k8m",
-      "portal": "owner",
-      "username": "HostAlpha31896",
-      "normalizedUsername": "hostalpha31896",
-      "userEmail": "hostalpha31896_mwhlcngirxf@owner.airbus.ke",
-      "userId": "u_1794732432066_k8m",
-      "passwordHash": "legacy256$$2b$10$uPFsMVIq.7degTa3ccIhfexub8aDDmMh6Sp771f.wTnW8l1fwzJGe",
-      "passwordFingerprint": {
-        "exactHash": "b28b1704c2b07623c1481323f7596e27f7e3a64b5bb93febc564117d7daa1a90",
-        "lowerHash": "56d9e1386b4df816bde675c78abecc44ab0acdb2856c0fa7a52263ef09fcb4e4",
-        "strippedHash": "9ca16cd626e8e87bb7bbdbbfba5b373f605da95ee2d0af56fd987e0bbdc5a226",
-        "normalizedLength": 14,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "106029e056c2",
-          "2fa0cc5bdea5",
-          "3d76dd72ff2c",
-          "3dbb1872fa71",
-          "434072626a97",
-          "4781b0d7b23f",
-          "755a2824491d",
-          "80acf03fddd1",
-          "82c03c5c0546",
-          "96aef8af3c59",
-          "b04e6ae51329",
-          "b60895c3792f",
-          "ba3c7947f509",
-          "bb398ca79f02",
-          "c6762dead7c4",
-          "f7c98cdd85b1"
-        ]
-      },
-      "createdAt": 1794732432066,
-      "updatedAt": 1794732432066
-    },
-    {
-      "id": "cred_owner_u_1794732452479_cuj",
-      "portal": "owner",
-      "username": "HostAlpha52291",
-      "normalizedUsername": "hostalpha52291",
-      "userEmail": "hostalpha52291_mwhld37j1wq@owner.airbus.ke",
-      "userId": "u_1794732452479_cuj",
-      "passwordHash": "legacy256$$2b$10$22c4J8T9ewMUrI0YkCkn3u.jDOT3mM76S3xpFcqpP1B2z99qotpfq",
-      "passwordFingerprint": {
-        "exactHash": "56c299a3e6cb1050a71b20a84ad983593b07d66e3832852faebf03d0271f4e7f",
-        "lowerHash": "c3295c159e78461cb64929b8d79801ab3501647686b80e484412e7ba4750cbbf",
-        "strippedHash": "3fbe23fc95a706a151f4c86907d15987323702d026a485111dce3990df340bdd",
-        "normalizedLength": 14,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "106029e056c2",
-          "326467ce6e75",
-          "3dbb1872fa71",
-          "434072626a97",
-          "4781b0d7b23f",
-          "755a2824491d",
-          "96aef8af3c59",
-          "b60895c3792f",
-          "bb398ca79f02",
-          "bda8e0b61a15",
-          "c6762dead7c4",
-          "d8bfe6826258",
-          "dfc5bf89164c",
-          "e3eed4a101e6",
-          "ed1707e37e0f",
-          "f7c98cdd85b1"
-        ]
-      },
-      "createdAt": 1794732452479,
-      "updatedAt": 1794732452479
-    },
-    {
-      "id": "cred_owner_u_1794732480424_rt0",
-      "portal": "owner",
-      "username": "HostAlpha80230",
-      "normalizedUsername": "hostalpha80230",
-      "userEmail": "hostalpha80230_mwhldorr22a@owner.airbus.ke",
-      "userId": "u_1794732480424_rt0",
-      "passwordHash": "legacy256$$2b$10$MUZNToPp4prYjc3p3N0.AeyRJwG2TnEeO7c8bTzaIMH38pioMjTgS",
-      "passwordFingerprint": {
-        "exactHash": "f3e98320c725b31f93a4c26b32d9055d73e358c20924f0d3de4a0a428112282d",
-        "lowerHash": "9699e5b78a7a1021d29303de813e21b67786380427355dd7f2dedb735a30c10c",
-        "strippedHash": "04eb1740adda174e2b3d71738c17801ec9f9fc358bef6d86321005e9014aab32",
-        "normalizedLength": 14,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "0f3ffa0d8188",
-          "106029e056c2",
-          "123003e84765",
-          "3dbb1872fa71",
-          "434072626a97",
-          "4781b0d7b23f",
-          "755a2824491d",
-          "96aef8af3c59",
-          "a8ba7409b916",
-          "a9971501436a",
-          "b60895c3792f",
-          "bb398ca79f02",
-          "c6762dead7c4",
-          "d832653507ad",
-          "f2f553ef1510",
-          "f7c98cdd85b1"
-        ]
-      },
-      "createdAt": 1794732480424,
-      "updatedAt": 1794732480424
-    },
-    {
-      "id": "cred_owner_u_1794732513528_0jr",
-      "portal": "owner",
-      "username": "HostAlphaF2C5AE",
-      "normalizedUsername": "hostalphaf2c5ae",
-      "userEmail": "hostalphaf2c5ae_mwhleebc53k@owner.airbus.ke",
-      "userId": "u_1794732513528_0jr",
-      "passwordHash": "legacy256$$2b$10$AH0Sf.HgHjB1xxnu9XQ8l.0LReuTjDv94esvG6qTf46HxmcHD.jXq",
-      "passwordFingerprint": {
-        "exactHash": "6ff2a40844da7b0bfad00c852688372b93e19e81e20befceb98977bdceebb1db",
-        "lowerHash": "de35bc882e3e11a8796217c1cd81b81b3010780ec422745b9604cc49e948de96",
-        "strippedHash": "d50735da9aaf7b93ec29bcd77a80d501e99a1c706c8fa5d1a30b3a2b182bce34",
-        "normalizedLength": 15,
-        "charClasses": "luds",
-        "shingleHashes": [
-          "05b08ab36976",
-          "106029e056c2",
-          "26b9db80d0a9",
-          "3dbb1872fa71",
-          "434072626a97",
-          "4781b0d7b23f",
-          "755a2824491d",
-          "8b9dab5ad545",
-          "96aef8af3c59",
-          "b60895c3792f",
-          "b9eb63a9193d",
-          "bb398ca79f02",
-          "c6762dead7c4",
-          "d070e3caa945",
-          "d314ed98697f",
-          "f7c98cdd85b1",
-          "fc7ab25235e9"
-        ]
-      },
-      "createdAt": 1794732513528,
-      "updatedAt": 1794732513528
+      "updatedAt": 1796809890653,
+      "normalizedIdentifier": "davidmutua"
     }
   ],
   "authSessions": {
@@ -15337,6 +14843,13 @@
         "prevTreasuryBalV9": 0,
         "syncedRequestIds": []
       }
+    },
+    {
+      "id": "v10_engagement_and_advert_split",
+      "appliedAt": 1796890440269,
+      "snapshot": {
+        "backfillCompleted": true
+      }
     }
   ],
   "plusServiceRequests": [],
@@ -15734,5 +15247,107 @@
   "last_archived_fiscal_year": 2026,
   "admin_wallet_archives": [],
   "idempotencyCache": {},
-  "subscriptionNotificationKeys": []
+  "subscriptionNotificationKeys": [],
+  "passwordResetTokens": [],
+  "authConsistencyReport": {
+    "checkedAt": 1796891341333,
+    "totalUsers": 3,
+    "guestUsers": 1,
+    "hostUsers": 1,
+    "adminUsers": 1,
+    "orphanCredentials": 0,
+    "missingCredentialLinks": 0,
+    "hashMismatches": 0,
+    "missingOrCorruptedHashes": 0,
+    "passwordResetRequiredCount": 0,
+    "duplicateIdentifiers": 0,
+    "missingWallets": 0,
+    "rolePortalMismatches": 0,
+    "totalIssues": 0,
+    "issues": []
+  },
+  "targetLikes": [
+    {
+      "id": "tlike_1796890440269_3c19",
+      "userId": "guest@airbus.ke",
+      "targetType": "trip_dating",
+      "targetId": "tdp_1",
+      "createdAt": 1794665111201
+    },
+    {
+      "id": "tlike_1796890440269_d9ad",
+      "userId": "guest@airbus.ke",
+      "targetType": "trip_dating",
+      "targetId": "tdp_3",
+      "createdAt": 1795010711201
+    }
+  ],
+  "targetViews": [],
+  "advertRefunds": [],
+  "translationCache": {},
+  "engagementBaselines": {
+    "stayLikes:s1": 184,
+    "stayViews:s1": 1420,
+    "stayLikes:s2": 95,
+    "stayViews:s2": 890,
+    "stayLikes:s3": 240,
+    "stayViews:s3": 1650,
+    "stayLikes:s4": 390,
+    "stayViews:s4": 2480,
+    "stayLikes:s5": 165,
+    "stayViews:s5": 1200,
+    "stayLikes:s6": 92,
+    "stayViews:s6": 780,
+    "stayLikes:s7": 145,
+    "stayViews:s7": 1100,
+    "stayLikes:s8": 295,
+    "stayViews:s8": 1890,
+    "stayLikes:s_plus_1": 215,
+    "stayViews:s_plus_1": 920,
+    "stayLikes:s_plus_2": 180,
+    "stayViews:s_plus_2": 740,
+    "stayLikes:s_local_1": 74,
+    "stayViews:s_local_1": 680,
+    "stayLikes:s_local_2": 63,
+    "stayViews:s_local_2": 540,
+    "stayLikes:s_ww_1": 210,
+    "stayViews:s_ww_1": 1410,
+    "stayLikes:s_ww_2": 284,
+    "stayViews:s_ww_2": 1730,
+    "stayLikes:s_ww_3": 245,
+    "stayViews:s_ww_3": 1590,
+    "stayLikes:s_ww_4": 360,
+    "stayViews:s_ww_4": 2150,
+    "hostFollows:owner@airbus.ke": 382,
+    "postLikes:post_short_1": 620,
+    "postViews:post_short_1": 4200,
+    "postLikes:post_video_2": 980,
+    "postViews:post_video_2": 7800,
+    "postLikes:post_photo_3": 410,
+    "postViews:post_photo_3": 3100,
+    "postLikes:post_pending_4": 0,
+    "postViews:post_pending_4": 0,
+    "profileLikes:tdp_1": 41,
+    "profileViews:tdp_1": 310,
+    "profileLikes:tdp_2": 67,
+    "profileViews:tdp_2": 480,
+    "profileLikes:tdp_3": 88,
+    "profileViews:tdp_3": 620,
+    "profileLikes:tdp_4": 38,
+    "profileViews:tdp_4": 295,
+    "profileLikes:tdp_5": 54,
+    "profileViews:tdp_5": 410,
+    "profileLikes:tdp_6": 31,
+    "profileViews:tdp_6": 220
+  },
+  "listingVisibilityGuardReport": {
+    "checkedAt": 1796891041333,
+    "totalStays": 16,
+    "approvedStays": 16,
+    "visibleInPublicFeed": 16,
+    "hiddenApprovedCount": 0,
+    "driftCount": 0,
+    "repairedCount": 0,
+    "issues": []
+  }
 }

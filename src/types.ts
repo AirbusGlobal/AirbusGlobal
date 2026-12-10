@@ -6,14 +6,20 @@ export interface User {
   id: string;
   name: string;
   username?: string;
+  normalizedUsername?: string;
+  normalizedEmail?: string;
   email: string;
   role: UserRole;
   portal?: AuthPortal | 'admin';
   passwordHash?: string;
+  passwordResetRequired?: boolean;
+  passwordResetReason?: string;
   phone?: string;
   location?: string;
   bio?: string;
   languages?: string;
+  preferredLanguage?: string;
+  avatarUrl?: string;
   photos?: string[];
   videos?: string[];
   idVerified: boolean;
@@ -47,12 +53,65 @@ export interface CredentialRecord {
   portal: AuthPortal;
   username: string;
   normalizedUsername: string;
+  normalizedIdentifier?: string;
   userEmail: string;
   userId: string;
   passwordHash: string;
   passwordFingerprint: PasswordFingerprint;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface PasswordResetTokenRecord {
+  id: string;
+  tokenHash: string;
+  userId: string;
+  userEmail: string;
+  portal: AuthPortal | 'admin';
+  issuedBy: 'self_flagged' | 'admin';
+  createdAt: number;
+  expiresAt: number;
+  usedAt?: number | null;
+}
+
+export interface AuthConsistencyReport {
+  checkedAt: number;
+  totalUsers: number;
+  guestUsers: number;
+  hostUsers: number;
+  adminUsers: number;
+  orphanCredentials: number;
+  missingCredentialLinks: number;
+  hashMismatches: number;
+  missingOrCorruptedHashes: number;
+  passwordResetRequiredCount: number;
+  duplicateIdentifiers: number;
+  missingWallets: number;
+  rolePortalMismatches: number;
+  totalIssues: number;
+  issues: Array<{
+    kind: string;
+    userId?: string;
+    identifier?: string;
+    role?: string;
+    detail: string;
+  }>;
+}
+
+export interface ListingVisibilityGuardReport {
+  checkedAt: number;
+  totalStays: number;
+  approvedStays: number;
+  visibleInPublicFeed: number;
+  hiddenApprovedCount: number;
+  driftCount: number;
+  repairedCount: number;
+  issues: Array<{
+    stayId: string;
+    title: string;
+    reasons: string[];
+    repaired: boolean;
+  }>;
 }
 
 export interface AuthSession {
@@ -197,6 +256,8 @@ export interface Stay {
   views: number;
   likesCount?: number;
   likedByUserEmails?: string[];
+  isLikedByViewer?: boolean;
+  isFollowingHost?: boolean;
   commentsCount?: number;
   comments?: VideoComment[];
   youtubeUrl?: string;
@@ -252,6 +313,7 @@ export interface Stay {
 
   // 4. AirBus Plus (VVVIP-only verified homes with hotel-style services)
   isPlusVVVIP?: boolean;
+  plusLocked?: boolean;
   plusServices?: string[]; // Concierge, daily cleaning, private chef, airport transfer, etc.
 
   // 5. AirBus Local (Local market stays & guide experiences)
@@ -607,8 +669,12 @@ export interface WalletTransaction {
   relatedPaymentId?: string;
   related_payment_id?: string;
   advertId?: string;
+  relatedAdvertId?: string;
   listingId?: string;
+  carrierListingId?: string;
   hostEmail?: string;
+  transactionGroupId?: string;
+  transaction_group_id?: string;
   note: string;
   createdAt: number;
   created_at?: number;
@@ -975,6 +1041,8 @@ export interface Post {
   shares: number;
   viralityScore?: number;
   activeAds?: AdRequest[];
+  isLikedByViewer?: boolean;
+  isFollowingHost?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -1001,6 +1069,7 @@ export type LedgerEntryType =
   | 'vvvip'
   | 'hold'
   | 'release'
+  | 'refund'
   | 'SPECIAL_REFUND';
 
 export interface LedgerEntry {
@@ -1010,6 +1079,7 @@ export interface LedgerEntry {
   amount: number; // Integer KES
   type: LedgerEntryType;
   referenceId?: string;
+  relatedAdvertId?: string;
   paymentCode?: string;
   purpose?: AdminWalletPurpose;
   fiscalYear?: number;
@@ -1018,6 +1088,9 @@ export interface LedgerEntry {
   approvingAdmin?: string;
   description: string;
   idempotencyKey?: string;
+  transactionGroupId?: string;
+  transaction_group_id?: string;
+  carrierListingId?: string;
   createdAt: number;
 }
 
@@ -1088,7 +1161,7 @@ export interface WalletRecord {
 }
 
 // --- Adverts (10 Slots per Video/Short) ---
-export type AdRequestStatus = 'pending' | 'active' | 'approved' | 'declined' | 'rejected' | 'expired';
+export type AdRequestStatus = 'pending' | 'active' | 'approved' | 'declined' | 'rejected' | 'expired' | 'refunded';
 
 export interface AdRequest {
   id: string;
@@ -1096,6 +1169,8 @@ export interface AdRequest {
   hostEmail?: string;
   stayId: string;
   listingId?: string;
+  carrier_listing_id?: string;
+  ownerId?: string;
   title: string;
   description: string;
   imageUrl: string;
@@ -1104,10 +1179,13 @@ export interface AdRequest {
   tag?: string;
   days: number;
   totalAmount: number; // e.g. 300 KES
+  fee?: number;
   amount_paid?: number;
   amountPaid?: number;
   platformFee: number;
+  adminShare?: number;
   hostNet: number;
+  ownerShare?: number;
   status: AdRequestStatus;
   views?: number;
   clicks?: number;
@@ -1120,10 +1198,17 @@ export interface AdRequest {
   approvedBy?: string | null;
   approvedAt?: number | null;
   approvedPaymentId?: string | null;
+  transaction_group_id?: string | null;
   hostTxId?: string | null;
+  ownerTxId?: string | null;
   adminTxId?: string | null;
+  ownerAlertFlagged?: boolean;
+  refundedAt?: number | null;
+  refundedBy?: string | null;
+  refundReason?: string | null;
   expiryNotifiedAt?: number | null;
   extensionOfAdId?: string | null;
+  idempotencyKey?: string;
   createdAt: number;
 }
 
@@ -1395,5 +1480,41 @@ export interface SnappAddCampaign {
   expiresAt: number;
 }
 
+export type EngagementTargetType = 'listing' | 'post' | 'short' | 'trip_dating' | 'host';
 
+export interface TargetLikeRecord {
+  id: string;
+  userId: string;
+  targetType: EngagementTargetType;
+  targetId: string;
+  createdAt: number;
+}
 
+export interface TargetViewRecord {
+  id: string;
+  targetType: EngagementTargetType;
+  targetId: string;
+  viewerId?: string;
+  sessionId?: string;
+  createdAt: number;
+}
+
+export interface AdvertRefundRecord {
+  id: string;
+  advertId: string;
+  fee: number;
+  adminShare?: number;
+  adminReversedKes?: number;
+  ownerShare?: number;
+  ownerReversedKes?: number;
+  ownerRefunded?: number;
+  ownerShortfallKes: number;
+  ownerAlertFlagged?: boolean;
+  advertiserEmail: string;
+  ownerEmail?: string;
+  ownerId?: string;
+  transactionGroupId: string;
+  reason: string;
+  refundedBy: string;
+  createdAt: number;
+}

@@ -25,6 +25,7 @@ import {
   Loader2,
   Check,
   AlertCircle,
+  Languages,
 } from 'lucide-react';
 import {
   getNotificationPermission,
@@ -34,6 +35,7 @@ import {
   isNotificationSupported,
 } from '../utils/notifications';
 import { SharedVideoPlayer } from './shared/SharedVideoPlayer';
+import { useTranslationContext, SUPPORTED_LANGUAGES } from '../context/TranslationContext';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -129,6 +131,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [phone, setPhone] = useState(user?.phone || '');
   const [location, setLocation] = useState(user?.location || '');
   const [bio, setBio] = useState(user?.bio || '');
+  const { targetLanguage, setPreferredLanguage } = useTranslationContext();
+  const [preferredLangState, setPreferredLangState] = useState(
+    user?.preferredLanguage || targetLanguage || 'English'
+  );
   const [languages, setLanguages] = useState(user?.languages || 'English, Swahili');
   const [photos, setPhotos] = useState<string[]>(user?.photos || []);
   const [videos, setVideos] = useState<string[]>(user?.videos || []);
@@ -158,6 +164,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setLocation(user.location || '');
       setBio(user.bio || '');
       setLanguages(user.languages || 'English, Swahili');
+      if (user.preferredLanguage) setPreferredLangState(user.preferredLanguage);
       setPhotos(user.photos || []);
       setVideos(user.videos || []);
     }
@@ -329,9 +336,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         location: location.trim(),
         bio: bio.trim(),
         languages: languages.trim(),
+        preferredLanguage: preferredLangState,
         photos,
         videos,
       });
+      await setPreferredLanguage(preferredLangState);
       setProfileMsg('Profile and media saved successfully!');
       showToast?.('Profile updated successfully!');
       setTimeout(() => setProfileMsg(null), 3000);
@@ -541,17 +550,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             </div>
 
-            <div>
-              <label className="text-xs font-bold text-stone-700 dark:text-stone-300 block mb-1">
-                Languages Spoken
-              </label>
-              <input
-                type="text"
-                value={languages}
-                onChange={e => setLanguages(e.target.value)}
-                placeholder="e.g. English, Swahili, French"
-                className="w-full px-3 py-2 bg-stone-50 dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs outline-none focus:border-stone-500"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-bold text-stone-700 dark:text-stone-300 block mb-1">
+                  Languages Spoken
+                </label>
+                <input
+                  type="text"
+                  value={languages}
+                  onChange={e => setLanguages(e.target.value)}
+                  placeholder="e.g. English, Swahili, French"
+                  className="w-full px-3 py-2 bg-stone-50 dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs outline-none focus:border-stone-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-stone-700 dark:text-stone-300 flex items-center gap-1 mb-1">
+                  <Languages className="w-3.5 h-3.5 text-[#e4002b]" />
+                  <span>Preferred Card Language</span>
+                </label>
+                <select
+                  value={
+                    SUPPORTED_LANGUAGES.some(l => l.value.toLowerCase() === preferredLangState.toLowerCase())
+                      ? preferredLangState
+                      : 'English'
+                  }
+                  onChange={e => {
+                    const next = e.target.value;
+                    setPreferredLangState(next);
+                    setPreferredLanguage(next);
+                  }}
+                  className="w-full px-3 py-2 bg-stone-50 dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs outline-none focus:border-stone-500 cursor-pointer"
+                >
+                  {SUPPORTED_LANGUAGES.map(opt => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             {/* Profile Photos Section (Max 3 Photos) */}

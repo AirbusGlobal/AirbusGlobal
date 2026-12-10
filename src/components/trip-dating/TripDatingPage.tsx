@@ -47,6 +47,8 @@ import {
   Navigation,
   Palette,
   ThumbsUp,
+  Loader2,
+  RotateCcw,
 } from 'lucide-react';
 import {
   TripDatingProfile,
@@ -58,6 +60,90 @@ import { api } from '../../api';
 import { SharedVideoPlayer } from '../shared/SharedVideoPlayer';
 import { InfiniteFeed } from '../shared/InfiniteFeed';
 import { formatEATDateTime } from '../../utils/time';
+import { formatCount } from '../../utils/formatCount';
+import { useCardTranslation } from '../../context/TranslationContext';
+
+const TRIP_DATING_INTENTION_LABELS: Record<string, string> = {
+  serious_relationship: 'Looking for Serious Relationship',
+  dating_companionship: 'Dating & Companionship',
+  travel_partner: 'Travel & Adventure Partner',
+  friendship: 'Meaningful Friendship',
+};
+
+const TripDatingCardShell: React.FC<{
+  profile: TripDatingProfile & { matchScore?: { tags?: string[] } };
+  isFacebookBg: boolean;
+  children: (t: (s?: string | null) => string) => React.ReactNode;
+}> = ({ profile, isFacebookBg, children }) => {
+  const intentionLabel = TRIP_DATING_INTENTION_LABELS[profile.datingIntention] || '';
+  const texts = React.useMemo(
+    () => [
+      profile.location || profile.city,
+      intentionLabel,
+      profile.description,
+      profile.lookingFor,
+      ...(profile.matchScore?.tags || []).slice(0, 4),
+      'Verified Member',
+      'Watch 9:16 Video',
+      'View Gallery',
+      'What I am looking for:',
+      'Show Interest',
+      'Interested ❤️',
+      'Report',
+      'Report Profile',
+      'Share Profile',
+      'Contact Unlocked (Live)',
+      'Copy',
+      'Copied!',
+      'Call',
+      'km away',
+      '10-minute temporary unlock · KES 50 from AirBus Wallet',
+    ],
+    [profile.id, profile.location, profile.city, intentionLabel, profile.description, profile.lookingFor]
+  );
+
+  const { t, loading, failed, retry, isRtl } = useCardTranslation(texts, {
+    protectedTokens: [profile.fullName],
+  });
+
+  return (
+    <article
+      dir={isRtl ? 'rtl' : 'ltr'}
+      className={`feed-snap-card border rounded-3xl overflow-hidden transition relative ${
+        isFacebookBg
+          ? 'bg-white border-[#DADDE1] shadow-md hover:border-[#BCC0C4]'
+          : 'bg-neutral-900/90 border-neutral-800 shadow-2xl hover:border-neutral-700/80'
+      }`}
+    >
+      {(loading || failed) && (
+        <div
+          className={`px-4 py-1.5 border-b text-[11px] flex items-center justify-between ${
+            isFacebookBg
+              ? 'bg-[#F0F2F5] border-[#DADDE1] text-[#65676B]'
+              : 'bg-neutral-950/90 border-neutral-800 text-neutral-300'
+          }`}
+        >
+          {loading ? (
+            <span className="inline-flex items-center gap-1.5 font-semibold text-purple-400">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              <span>Translating card...</span>
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={retry}
+              className="inline-flex items-center gap-1.5 font-semibold text-amber-400 hover:underline cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Translation unavailable — Retry</span>
+            </button>
+          )}
+        </div>
+      )}
+      {children(t)}
+    </article>
+  );
+};
 
 interface TripDatingPageProps {
   currentUser?: any;
@@ -913,10 +999,49 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
     return () => clearInterval(timer);
   }, [sessionId]);
 
-  // Handle Heart Reaction on Trip Dating video card
+  // Listen for live SSE engagement updates for Trip Dating cards
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      if (!detail || detail.targetType !== 'trip_dating') return;
+      const targetId = detail.targetId;
+      setProfiles(prev =>
+        prev.map(p =>
+          p.id === targetId
+            ? {
+                ...p,
+                views: typeof detail.viewsCount === 'number' ? detail.viewsCount : p.views,
+                likes: typeof detail.likesCount === 'number' ? detail.likesCount : p.likes,
+              }
+            : p
+        )
+      );
+      setWatchingVideoProfile(prev =>
+        prev && prev.id === targetId
+          ? {
+              ...prev,
+              views: typeof detail.viewsCount === 'number' ? detail.viewsCount : prev.views,
+              likes: typeof detail.likesCount === 'number' ? detail.likesCount : prev.likes,
+            }
+          : prev
+      );
+    };
+    window.addEventListener('airbus:engagement-update', handler);
+    return () => window.removeEventListener('airbus:engagement-update', handler);
+  }, []);
+
+  // Handle Heart Reaction on Trip Dating video card (requires authentication)
   const handleHeartReaction = async (profileId: string) => {
+    if (!currentUser) {
+      onOpenAuth?.();
+      showToast?.('Please sign in to like Trip Dating profiles.');
+      return;
+    }
+
     const target = profiles.find(p => p.id === profileId);
-    const willBeLiked = target ? !target.isLikedByViewer : true;
+    const prevLiked = Boolean(target?.isLikedByViewer);
+    const prevLikes = target?.likes || 0;
+    const willBeLiked = !prevLiked;
 
     // Small scale-up pulse animation on Heart button on toggle
     setActiveHeartPulseId(profileId);
@@ -979,8 +1104,20 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
           prev ? { ...prev, likes: res.totalLikes, isLikedByViewer: res.liked } : null
         );
       }
-    } catch (err) {
-      console.error('Heart reaction error:', err);
+    } catch (err: any) {
+      setProfiles(prev =>
+        prev.map(p =>
+          p.id === profileId ? { ...p, likes: prevLikes, isLikedByViewer: prevLiked } : p
+        )
+      );
+      if (watchingVideoProfile?.id === profileId) {
+        setWatchingVideoProfile(prev =>
+          prev ? { ...prev, likes: prevLikes, isLikedByViewer: prevLiked } : null
+        );
+      }
+      if (err?.status === 401) {
+        onOpenAuth?.();
+      }
     }
   };
 
@@ -2079,14 +2216,9 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
               const isLocallyUnlocked = profile.isUnlocked || countdownSeconds > 0;
 
               return (
-                <article
-                  key={profile.id}
-                  className={`feed-snap-card border rounded-3xl overflow-hidden transition relative ${
-                    isFacebookBg
-                      ? 'bg-white border-[#DADDE1] shadow-md hover:border-[#BCC0C4]'
-                      : 'bg-neutral-900/90 border-neutral-800 shadow-2xl hover:border-neutral-700/80'
-                  }`}
-                >
+                <TripDatingCardShell key={profile.id} profile={profile} isFacebookBg={isFacebookBg}>
+                  {(t) => (
+                  <>
                   {/* Photo Gallery Viewer (up to 4 photos) */}
                   <div className="relative aspect-[4/3] sm:aspect-[16/10] bg-neutral-950 overflow-hidden group">
                     <img
@@ -2110,7 +2242,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                     <div className="absolute top-3 left-3 right-3 flex items-center justify-between pointer-events-none">
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/60 backdrop-blur-md border border-white/10 text-xs font-medium text-emerald-300">
                         <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                        Verified Member
+                        {t('Verified Member')}
                       </span>
 
                       <div className="flex items-center gap-2 pointer-events-auto">
@@ -2127,7 +2259,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                           >
                             <span className="w-2 h-2 rounded-full bg-white animate-ping" />
                             <Play className="w-3 h-3 fill-white text-white" />
-                            <span>Watch 9:16 Video</span>
+                            <span>{t('Watch 9:16 Video')}</span>
                             <span className="text-[10px] bg-black/40 px-1 py-0.2 rounded font-mono">
                               {profile.videoDuration || 60}s
                             </span>
@@ -2164,7 +2296,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                               profile.isLikedByViewer ? 'fill-white text-white animate-pulse' : 'text-rose-400'
                             }`}
                           />
-                          <span className="text-[11px] font-mono">{profile.likes || 0}</span>
+                          <span className="text-[11px] font-mono">{formatCount(profile.likes || 0)}</span>
                         </button>
 
                         <span className="px-2.5 py-1 rounded-full bg-black/60 backdrop-blur-md border border-white/10 text-[11px] font-medium text-neutral-300">
@@ -2209,7 +2341,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                       className="absolute bottom-3 right-3 px-2.5 py-1 rounded-xl bg-black/60 backdrop-blur-md border border-white/10 text-[11px] text-neutral-300 hover:text-white transition flex items-center gap-1 cursor-pointer"
                     >
                       <Camera className="w-3 h-3" />
-                      View Gallery
+                      {t('View Gallery')}
                     </button>
                   </div>
 
@@ -2255,7 +2387,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
                                   </h4>
                                   <span className="text-[11px] text-rose-300 font-medium flex items-center gap-1">
-                                    <MapPin className="w-3 h-3 text-rose-400" /> {profile.location || profile.city} · {profile.distanceKm} km away
+                                    <MapPin className="w-3 h-3 text-rose-400" /> {t(profile.location || profile.city)} · {profile.distanceKm} {t('km away')}
                                   </span>
                                 </div>
                               </div>
@@ -2264,7 +2396,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                                 <div className="flex flex-wrap gap-1">
                                   {profile.matchScore.tags.map((tag, tIdx) => (
                                     <span key={tIdx} className="px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[10px] font-medium">
-                                      ✨ {tag}
+                                      ✨ {t(tag)}
                                     </span>
                                   ))}
                                 </div>
@@ -2272,7 +2404,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                               <div>
                                 <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block mb-0.5">Condensed Bio</span>
                                 <p className="text-xs text-neutral-300 line-clamp-3 leading-relaxed">
-                                  {profile.description}
+                                  {t(profile.description)}
                                 </p>
                               </div>
                             </div>
@@ -2287,7 +2419,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                         >
                           <span className="flex items-center gap-1">
                             <MapPin className={`w-3.5 h-3.5 shrink-0 ${isFacebookBg ? 'text-[#1877F2]' : 'text-rose-400'}`} />
-                            <span>{profile.location || profile.city}</span>
+                            <span>{t(profile.location || profile.city)}</span>
                           </span>
                           <span
                             className={`px-2 py-0.5 rounded-full border text-[11px] font-medium flex items-center gap-1 ${
@@ -2297,7 +2429,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                             }`}
                           >
                             <Navigation className={`w-3 h-3 ${isFacebookBg ? 'text-[#1877F2]' : 'text-rose-400'}`} />
-                            <span>{profile.distanceKm} km away</span>
+                            <span>{profile.distanceKm} {t('km away')}</span>
                           </span>
                         </div>
                       </div>
@@ -2380,9 +2512,10 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                               ? 'bg-[#F0F2F5] text-[#65676B]'
                               : 'bg-neutral-800 text-neutral-300'
                           }`}
+                          title={`${(profile.views || 0).toLocaleString()} views`}
                         >
                           <Eye className={`w-3.5 h-3.5 ${isFacebookBg ? 'text-[#65676B]' : 'text-neutral-400'}`} />
-                          <span>{profile.views || 0}</span>
+                          <span>{formatCount(profile.views || 0)}</span>
                         </div>
 
                         {/* Quick Heart Reaction Button */}
@@ -2406,7 +2539,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                               profile.isLikedByViewer ? 'fill-rose-500 text-rose-500' : ''
                             }`}
                           />
-                          <span>{profile.likes || 0}</span>
+                          <span>{formatCount(profile.likes || 0)}</span>
                         </button>
 
                         {/* 3-Dots Action Menu: Report Profile & Share Profile */}
@@ -2438,7 +2571,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                                 className="w-full px-3 py-2 text-left text-xs text-rose-300 hover:bg-rose-500/10 flex items-center gap-2 cursor-pointer transition font-medium"
                               >
                                 <Flag className="w-3.5 h-3.5 text-rose-400" />
-                                <span>Report Profile</span>
+                                <span>{t('Report Profile')}</span>
                               </button>
                               <button
                                 type="button"
@@ -2449,7 +2582,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                                 className="w-full px-3 py-2 text-left text-xs text-neutral-200 hover:bg-neutral-800 flex items-center gap-2 cursor-pointer transition font-medium"
                               >
                                 <Share2 className="w-3.5 h-3.5 text-neutral-400" />
-                                <span>Share Profile</span>
+                                <span>{t('Share Profile')}</span>
                               </button>
                             </div>
                           )}
@@ -2467,10 +2600,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                         }`}
                       >
                         <Sparkles className={`w-3 h-3 ${isFacebookBg ? 'text-[#1877F2]' : 'text-rose-400'}`} />
-                        {profile.datingIntention === 'serious_relationship' && 'Looking for Serious Relationship'}
-                        {profile.datingIntention === 'dating_companionship' && 'Dating & Companionship'}
-                        {profile.datingIntention === 'travel_partner' && 'Travel & Adventure Partner'}
-                        {profile.datingIntention === 'friendship' && 'Meaningful Friendship'}
+                        {t(TRIP_DATING_INTENTION_LABELS[profile.datingIntention] || '')}
                       </span>
                     </div>
 
@@ -2480,7 +2610,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                         isFacebookBg ? 'text-[#1C1E21]' : 'text-neutral-300'
                       }`}
                     >
-                      {profile.description}
+                      {t(profile.description)}
                     </p>
 
                     {/* Looking For snippet */}
@@ -2497,9 +2627,9 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                             isFacebookBg ? 'text-[#1877F2]' : 'text-rose-400'
                           }`}
                         >
-                          What I am looking for:
+                          {t('What I am looking for:')}
                         </span>
-                        {profile.lookingFor}
+                        {t(profile.lookingFor)}
                       </div>
                     )}
 
@@ -2566,7 +2696,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                           title={`Show interest in ${profile.fullName}'s video profile`}
                         >
                           <Heart className={`w-4 h-4 ${profile.isLikedByViewer ? 'fill-white text-white animate-bounce' : 'text-rose-500'}`} />
-                          <span className="hidden xs:inline sm:inline">{profile.isLikedByViewer ? 'Interested ❤️' : 'Show Interest'}</span>
+                          <span className="hidden xs:inline sm:inline">{t(profile.isLikedByViewer ? 'Interested ❤️' : 'Show Interest')}</span>
                           <span
                             className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
                               isFacebookBg && !profile.isLikedByViewer
@@ -2574,7 +2704,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                                 : 'bg-black/50 text-white'
                             }`}
                           >
-                            {profile.likes || 0}
+                            {formatCount(profile.likes || 0)}
                           </span>
                         </button>
 
@@ -2593,7 +2723,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                           title="Report suspicious or inappropriate profile"
                         >
                           <Flag className="w-3.5 h-3.5" />
-                          <span className="hidden sm:inline">Report</span>
+                          <span className="hidden sm:inline">{t('Report')}</span>
                         </button>
                       </div>
                     )}
@@ -2616,7 +2746,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                                   isFacebookBg ? 'text-emerald-700' : 'text-emerald-400'
                                 }`}
                               >
-                                Contact Unlocked (Live)
+                                {t('Contact Unlocked (Live)')}
                               </span>
                             </div>
                             <div
@@ -2660,7 +2790,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                                 }`}
                               >
                                 <Copy className="w-3.5 h-3.5" />
-                                {copiedPhone === profile.phoneNumber ? 'Copied!' : 'Copy'}
+                                {t(copiedPhone === profile.phoneNumber ? 'Copied!' : 'Copy')}
                               </button>
 
                               <a
@@ -2668,7 +2798,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                                 className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition"
                               >
                                 <Phone className="w-3.5 h-3.5" />
-                                Call
+                                {t('Call')}
                               </a>
 
                               <a
@@ -2719,7 +2849,7 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                                 </span>
                               </div>
                               <p className={`text-[11px] ${isFacebookBg ? 'text-[#65676B]' : 'text-neutral-500'}`}>
-                                10-minute temporary unlock · KES 50 from AirBus Wallet
+                                {t('10-minute temporary unlock · KES 50 from AirBus Wallet')}
                               </p>
                             </div>
                           </div>
@@ -2758,7 +2888,9 @@ export const TripDatingPage: React.FC<TripDatingPageProps> = ({
                       )}
                     </div>
                   </div>
-                </article>
+                  </>
+                  )}
+                </TripDatingCardShell>
               );
             })}
           </InfiniteFeed>

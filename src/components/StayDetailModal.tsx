@@ -62,6 +62,8 @@ import { AdvertModal } from './AdvertModal';
 import { ViralityModal } from './ViralityModal';
 import { ComplimentaryGiftsSelector } from './ComplimentaryGiftsSelector';
 import { StayWeatherWidget } from './StayWeatherWidget';
+import { formatCount } from '../utils/formatCount';
+import { useTranslationContext, isLanguageRtl, isOriginalEnglish } from '../context/TranslationContext';
 
 
 interface StayDetailModalProps {
@@ -185,6 +187,14 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
   const [translatedFields, setTranslatedFields] = useState<StayTranslationFields | null>(null);
   const [translating, setTranslating] = useState<boolean>(false);
   const [translateError, setTranslateError] = useState<string | null>(null);
+  const { targetLanguage: globalLanguage, showOriginal: globalShowOriginal } = useTranslationContext();
+
+  // Followers list modal
+  const [followersModalOpen, setFollowersModalOpen] = useState(false);
+  const [followersList, setFollowersList] = useState<
+    Array<{ followerEmail: string; name: string; username?: string; role?: string; followedAt: number }>
+  >([]);
+  const [loadingFollowers, setLoadingFollowers] = useState(false);
 
   // Comments State
   const [comments, setComments] = useState<VideoComment[]>(stay?.comments || []);
@@ -289,6 +299,59 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
       setCheckoutStep('details');
     }
   }, [stay?.id, user?.email]);
+
+  // Listen for live SSE engagement updates (views, likes, followers)
+  useEffect(() => {
+    if (!stay?.id) return;
+    const ownerKey = (stay.ownerEmail || stay.owner || '').toLowerCase();
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      if (!detail) return;
+      if (detail.targetType === 'listing' && detail.targetId === stay.id) {
+        if (typeof detail.viewsCount === 'number') setViewsCount(detail.viewsCount);
+        if (typeof detail.likesCount === 'number') setLikesCount(detail.likesCount);
+      } else if (detail.targetType === 'owner_follow' && String(detail.targetId || '').toLowerCase() === ownerKey) {
+        if (typeof detail.followerCount === 'number') setFollowerCount(detail.followerCount);
+      }
+    };
+    window.addEventListener('airbus:engagement-update', handler);
+    return () => window.removeEventListener('airbus:engagement-update', handler);
+  }, [stay?.id, stay?.ownerEmail, stay?.owner]);
+
+  // Follow global language bar preference automatically when modal opens or language changes
+  useEffect(() => {
+    if (!isOpen || !stay) return;
+    if (globalShowOriginal || isOriginalEnglish(globalLanguage)) {
+      setTranslationLang('English');
+      setTranslatedFields(null);
+      setTranslateError(null);
+      return;
+    }
+    let cancelled = false;
+    setTranslating(true);
+    setTranslateError(null);
+    const stayNights = stay.nights || 1;
+    api
+      .translateStay(stay.id, {
+        targetLanguage: globalLanguage,
+        priceText: `${currency} ${Math.round(stay.price * (CURRENCY_RATES[currency] || 1)).toLocaleString()} for ${stayNights} ${stayNights === 1 ? 'night' : 'nights'}`,
+      })
+      .then(res => {
+        if (cancelled) return;
+        setTranslationLang(res.language || globalLanguage);
+        setTranslatedFields(res.isOriginal ? null : res.translated);
+      })
+      .catch(err => {
+        if (cancelled) return;
+        setTranslateError(err?.message || 'Translation temporarily unavailable.');
+      })
+      .finally(() => {
+        if (!cancelled) setTranslating(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, stay?.id, globalLanguage, globalShowOriginal]);
 
   // Gold Host Optional Listing Audio state (ALWAYS starts paused on arrival; never autoplays with sound)
   const activeListingAudio =
@@ -400,6 +463,8 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
   };
 
   const isOwnerExpired = Boolean(stay.ownerSubscriptionExpired || stay.status === 'expired');
+  const isPlusLocked = Boolean(stay.plusLocked);
+  const bookingLocked = isOwnerExpired || isPlusLocked;
 
   // Pricing math
   const nights = Math.max(1, Math.round((new Date(checkOut).getTime() - new Date(checkIn).getTime()) / 864e5));
@@ -443,11 +508,14 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
   // Handle like toggle with optimistic updates
   const handleToggleLike = async () => {
     if (!user) {
-      alert('Please sign in to like this video stay.');
+      onOpenAuth?.();
+      showToast?.('Please sign in to like this listing.');
       return;
     }
-    const newLiked = !liked;
-    const newCount = newLiked ? likesCount + 1 : Math.max(0, likesCount - 1);
+    const prevLiked = liked;
+    const prevCount = likesCount;
+    const newLiked = !prevLiked;
+    const newCount = newLiked ? prevCount + 1 : Math.max(0, prevCount - 1);
     setLiked(newLiked);
     setLikesCount(newCount);
 
@@ -456,21 +524,27 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
       setLiked(res.isLiked);
       setLikesCount(res.likesCount);
       onUpdateStay?.(stay.id, { likesCount: res.likesCount });
-    } catch (e) {
-      setLiked(!newLiked);
-      setLikesCount(likesCount);
+    } catch (e: any) {
+      setLiked(prevLiked);
+      setLikesCount(prevCount);
+      if (e?.status === 401) {
+        onOpenAuth?.();
+      }
     }
   };
 
   // Handle follow toggle with optimistic updates
   const handleToggleFollow = async () => {
     if (!user) {
-      alert('Please sign in to follow this host.');
+      onOpenAuth?.();
+      showToast?.('Please sign in to follow this host.');
       return;
     }
     const hostEmail = stay.ownerEmail || stay.owner || 'host@airbus.ke';
-    const newFollowing = !isFollowing;
-    const newCount = newFollowing ? followerCount + 1 : Math.max(0, followerCount - 1);
+    const prevFollowing = isFollowing;
+    const prevCount = followerCount;
+    const newFollowing = !prevFollowing;
+    const newCount = newFollowing ? prevCount + 1 : Math.max(0, prevCount - 1);
     setIsFollowing(newFollowing);
     setFollowerCount(newCount);
 
@@ -479,9 +553,30 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
       setIsFollowing(res.isFollowing);
       setFollowerCount(res.followerCount);
       onUpdateStay?.(stay.id, { hostFollowerCount: res.followerCount });
-    } catch (e) {
-      setIsFollowing(!newFollowing);
-      setFollowerCount(followerCount);
+    } catch (e: any) {
+      setIsFollowing(prevFollowing);
+      setFollowerCount(prevCount);
+      if (e?.status === 401) {
+        onOpenAuth?.();
+      } else if (e?.message) {
+        showToast?.(e.message);
+      }
+    }
+  };
+
+  const handleOpenFollowers = async () => {
+    const hostEmail = stay.ownerEmail || stay.owner || '';
+    if (!hostEmail) return;
+    setFollowersModalOpen(true);
+    setLoadingFollowers(true);
+    try {
+      const res = await api.getOwnerFollowers(hostEmail);
+      setFollowersList(res.followers || []);
+      if (typeof res.followerCount === 'number') setFollowerCount(res.followerCount);
+    } catch {
+      setFollowersList([]);
+    } finally {
+      setLoadingFollowers(false);
     }
   };
 
@@ -568,6 +663,10 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
 
   const handleBookingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isPlusLocked) {
+      alert('AirBus Plus VVVIP membership is required to book this listing.');
+      return;
+    }
     if (isOwnerExpired) {
       alert('This listing is temporarily unavailable.');
       return;
@@ -773,9 +872,14 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                   <span>{stay.hostName || 'AirBus Verified Host'}</span>
                   <CheckCircle2 className="w-4 h-4 text-emerald-500 fill-emerald-500/20" />
                 </div>
-                <div className="text-[11px] text-stone-500 dark:text-stone-400">
-                  {followerCount.toLocaleString()} followers · Verified 30-day host
-                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenFollowers}
+                  className="text-[11px] text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200 underline-offset-2 hover:underline cursor-pointer text-left"
+                  title="View host followers"
+                >
+                  {formatCount(followerCount)} followers · Verified 30-day host
+                </button>
               </div>
 
               {/* Follow Button */}
@@ -795,9 +899,12 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
             {/* Engagement Metrics (Views, Thumbs Up Likes, Comments) */}
             <div className="flex items-center gap-2">
               {/* Views */}
-              <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white dark:bg-stone-800 border border-stone-200 dark:border-stone-700 text-xs font-bold text-stone-600 dark:text-stone-300">
+              <div
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white dark:bg-stone-800 border border-stone-200 dark:border-stone-700 text-xs font-bold text-stone-600 dark:text-stone-300"
+                title={`${viewsCount.toLocaleString()} views`}
+              >
                 <Eye className="w-3.5 h-3.5 text-stone-400" />
-                <span>{viewsCount.toLocaleString()} views</span>
+                <span>{formatCount(viewsCount)} views</span>
               </div>
 
               {/* Likes */}
@@ -810,7 +917,7 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                 }`}
               >
                 <ThumbsUp className={`w-3.5 h-3.5 ${liked ? 'fill-current' : ''}`} />
-                <span>{likesCount.toLocaleString()}</span>
+                <span>{formatCount(likesCount)}</span>
               </button>
 
               {/* Virality Graph Button */}
@@ -830,8 +937,9 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
             const displayTitle = translatedFields?.title || stay.title;
             const displayLocation = translatedFields?.location || stay.location;
             const displayType = translatedFields?.type || stay.type;
+            const isTranslatedRtl = Boolean(translatedFields && isLanguageRtl(translationLang));
             return (
-              <div className="space-y-3">
+              <div dir={isTranslatedRtl ? 'rtl' : 'ltr'} className="space-y-3">
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="bg-[#fbbf24] text-stone-950 font-black text-[10px] px-2 py-0.5 rounded-full uppercase">
@@ -1494,13 +1602,15 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                     </div>
 
                     {/* Continue to Payment Step Button */}
-                    {isOwnerExpired ? (
+                    {bookingLocked ? (
                       <button
                         type="button"
                         disabled
                         className="w-full py-3 rounded-full bg-stone-300 dark:bg-stone-800 text-stone-500 dark:text-stone-400 font-extrabold text-xs cursor-not-allowed shadow-none"
                       >
-                        This listing is temporarily unavailable
+                        {isPlusLocked
+                          ? 'AirBus Plus VVVIP Membership Required to Book'
+                          : 'This listing is temporarily unavailable'}
                       </button>
                     ) : (
                       <button
@@ -1705,13 +1815,15 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                     </div>
 
                     {/* Booking Button */}
-                    {isOwnerExpired ? (
+                    {bookingLocked ? (
                       <button
                         type="button"
                         disabled
                         className="w-full py-3 rounded-full bg-stone-300 dark:bg-stone-800 text-stone-500 dark:text-stone-400 font-extrabold text-xs cursor-not-allowed shadow-none"
                       >
-                        This listing is temporarily unavailable
+                        {isPlusLocked
+                          ? 'AirBus Plus VVVIP Membership Required'
+                          : 'This listing is temporarily unavailable'}
                       </button>
                     ) : (
                       <button
@@ -1744,7 +1856,8 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                 <div className="grid grid-cols-2 gap-2 pt-2 border-t border-stone-200 dark:border-stone-800">
                   <button
                     onClick={() => onChatHost(stay.id)}
-                    className="py-2 px-3 rounded-full border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 hover:bg-stone-100 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    disabled={isPlusLocked}
+                    className="py-2 px-3 rounded-full border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 hover:bg-stone-100 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <MessageSquare className="w-3.5 h-3.5 text-stone-400" />
                     <span>Chat Host</span>
@@ -1752,7 +1865,8 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
 
                   <button
                     onClick={() => onNegotiate(stay.id)}
-                    className="py-2 px-3 rounded-full bg-gradient-to-r from-[#ff2e93] to-[#8b5cf6] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                    disabled={bookingLocked}
+                    className="py-2 px-3 rounded-full bg-gradient-to-r from-[#ff2e93] to-[#8b5cf6] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <BadgeDollarSign className="w-3.5 h-3.5" />
                     <span>Negotiate</span>
@@ -1760,7 +1874,7 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                 </div>
 
                 {/* Direct WhatsApp button ONLY when owner subscription is active */}
-                {stay.whatsapp && !isOwnerExpired && (
+                {stay.whatsapp && !bookingLocked && (
                   <a
                     ref={whatsappCtaRef}
                     href={`https://wa.me/${stay.whatsapp.replace(/[^0-9]/g, '')}?text=Hello!%20I'm%20inquiring%20about%20your%20stay%20on%20AirBus:%20${encodeURIComponent(
@@ -1777,10 +1891,16 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                   </a>
                 )}
 
-                {isOwnerExpired && (
-                  <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-2xl text-[11px] text-amber-700 dark:text-amber-300 text-center">
-                    Host contact details hidden. Host subscription has expired.
+                {isPlusLocked ? (
+                  <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-2xl text-[11px] text-amber-800 dark:text-amber-300 text-center">
+                    🔒 AirBus Plus VVVIP membership (Ksh 3,500) is required to unlock host contact details &amp; booking.
                   </div>
+                ) : (
+                  isOwnerExpired && (
+                    <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-2xl text-[11px] text-amber-700 dark:text-amber-300 text-center">
+                      Host contact details hidden. Host subscription has expired.
+                    </div>
+                  )
                 )}
               </div>
             </div>
@@ -2125,6 +2245,51 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
         isOpen={viralityModalOpen}
         onClose={() => setViralityModalOpen(false)}
       />
+
+      {/* Followers List Modal */}
+      {followersModalOpen && (
+        <div
+          onClick={() => setFollowersModalOpen(false)}
+          className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="w-full max-w-sm bg-white dark:bg-[#15171e] border border-stone-200 dark:border-stone-800 rounded-2xl p-4 shadow-2xl space-y-3"
+          >
+            <div className="flex items-center justify-between border-b border-stone-100 dark:border-stone-800 pb-2">
+              <div className="text-xs font-extrabold text-stone-900 dark:text-white">
+                {stay.hostName || 'Host'} · {formatCount(followerCount)} followers
+              </div>
+              <button
+                type="button"
+                onClick={() => setFollowersModalOpen(false)}
+                className="p-1 rounded-full text-stone-400 hover:text-stone-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {loadingFollowers ? (
+              <div className="py-6 text-center text-xs text-stone-400">Loading followers...</div>
+            ) : followersList.length === 0 ? (
+              <div className="py-6 text-center text-xs text-stone-400">No followers yet.</div>
+            ) : (
+              <ul className="max-h-60 overflow-y-auto divide-y divide-stone-100 dark:divide-stone-800 text-xs">
+                {followersList.map(f => (
+                  <li key={f.followerEmail} className="py-2 flex items-center justify-between">
+                    <div>
+                      <div className="font-bold text-stone-900 dark:text-white">{f.name}</div>
+                      {f.username && <div className="text-[10px] text-stone-400">@{f.username}</div>}
+                    </div>
+                    <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-500">
+                      {f.role === 'owner' ? 'Host' : f.role || 'Guest'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

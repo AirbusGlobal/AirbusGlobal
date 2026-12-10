@@ -50,6 +50,8 @@ import {
   ShortAnalyticsRecord,
   MediaAsset,
   TripDatingAdminCounts,
+  AuthConsistencyReport,
+  ListingVisibilityGuardReport,
 } from './types';
 import { isAdminRoute } from './config/adminRoute';
 
@@ -69,6 +71,19 @@ let sessionExpiredListener: ((slot: PortalSlot, message?: string) => void) | nul
 const API_BASE_URL = (
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) || ''
 ).replace(/\/$/, '');
+
+export function getViewSessionId(): string {
+  if (typeof window === 'undefined') return 'ssr_session';
+  try {
+    const existing = window.localStorage.getItem('airbus_view_session');
+    if (existing && existing.trim()) return existing.trim();
+    const generated = `vs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    window.localStorage.setItem('airbus_view_session', generated);
+    return generated;
+  } catch {
+    return 'anon_session';
+  }
+}
 
 // Static fallback data for GitHub Pages / static hosting without active Node server
 const STATIC_FALLBACK_STAYS: Stay[] = [
@@ -486,6 +501,9 @@ export const api = {
       if (data.code) apiErr.code = data.code;
       if (data.failedAttempts !== undefined) apiErr.failedAttempts = data.failedAttempts;
       if (data.showRecovery !== undefined) apiErr.showRecovery = data.showRecovery;
+      if (data.requireReset !== undefined) apiErr.requireReset = data.requireReset;
+      if (data.resetPortal) apiErr.resetPortal = data.resetPortal;
+      if (data.retryAfterSeconds !== undefined) apiErr.retryAfterSeconds = data.retryAfterSeconds;
       throw apiErr;
     }
     return data;
@@ -659,6 +677,36 @@ export const api = {
     return res;
   },
 
+  async requestPasswordReset(data: {
+    identifier: string;
+    portal?: 'guest' | 'owner' | 'email';
+  }): Promise<{
+    requested: boolean;
+    expiresInMinutes: number;
+    requiresResetFlow: boolean;
+    resetToken?: string;
+    userEmail?: string;
+  }> {
+    return this.request('/api/auth/password-reset/request', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  async confirmPasswordReset(data: {
+    token: string;
+    newPassword: string;
+  }): Promise<{ user: User; token: string; message: string }> {
+    const res = await this.request<{ user: User; token: string; message: string }>('/api/auth/password-reset/confirm', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+    const slot: PortalSlot =
+      res.user.role === 'admin' ? 'admin' : res.user.role === 'owner' ? 'owner' : 'guest';
+    this.setToken(res.token, slot);
+    return res;
+  },
+
   async logoutSession(slot?: PortalSlot): Promise<void> {
     const targetSlot = slot || this.getActivePortalSlot();
     const token = this.getToken(targetSlot);
@@ -730,6 +778,14 @@ export const api = {
     return this.request<{ user: User }>('/api/auth/profile', {
       method: 'PATCH',
       body: JSON.stringify(profileData),
+    });
+  },
+
+  async updateLanguagePreference(language: string, slot?: PortalSlot): Promise<{ user: User; preferredLanguage: string }> {
+    return this.request<{ user: User; preferredLanguage: string }>('/api/preferences/language', {
+      method: 'PUT',
+      portalSlot: slot,
+      body: JSON.stringify({ language }),
     });
   },
 
@@ -1050,12 +1106,15 @@ export const api = {
     return this.request(`/api/stays/check-live/${encodeURIComponent(id)}`);
   },
 
-  async incrementViews(id: string): Promise<{ views: number }> {
-    return this.request<{ views: number }>(`/api/stays/${id}/view`, { method: 'POST' });
+  async incrementViews(id: string, sessionId?: string): Promise<{ views: number; counted?: boolean }> {
+    return this.request<{ views: number; counted?: boolean }>(`/api/stays/${id}/view`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: sessionId || getViewSessionId() }),
+    });
   },
 
-  async recordStayView(id: string): Promise<{ views: number }> {
-    return this.incrementViews(id);
+  async recordStayView(id: string, sessionId?: string): Promise<{ views: number; counted?: boolean }> {
+    return this.incrementViews(id, sessionId);
   },
 
   async toggleLikeStay(id: string): Promise<{ likesCount: number; isLiked: boolean; liked: boolean }> {
@@ -1755,10 +1814,19 @@ export const api = {
   async translateBatch(payload: {
     targetLanguage: string;
     texts: string[];
+    protectedTokens?: string[];
   }): Promise<{
     language: string;
+    isoCode?: string;
+    rtl?: boolean;
     translations: Record<string, string>;
     engine?: string;
+    requestId?: string;
+    cacheHits?: number;
+    cacheMisses?: number;
+    failed?: boolean;
+    failedTexts?: string[];
+    error?: string | null;
   }> {
     return this.request('/api/translate/batch', {
       method: 'POST',
@@ -1850,10 +1918,37 @@ export const api = {
   },
 
   // Social Stats: Follow, Likes, Views
-  async toggleFollow(ownerId: string): Promise<{ isFollowing: boolean; followerCount: number }> {
+  async toggleFollow(ownerId: string): Promise<{ isFollowing: boolean; followerCount: number; ownerEmail?: string }> {
     return this.request(`/api/owners/${encodeURIComponent(ownerId)}/follow`, {
       method: 'POST',
     });
+  },
+
+  async getOwnerFollowers(ownerId: string): Promise<{
+    ownerEmail: string;
+    followerCount: number;
+    followers: Array<{
+      followerEmail: string;
+      name: string;
+      username?: string;
+      role?: string;
+      followedAt: number;
+    }>;
+  }> {
+    return this.request(`/api/owners/${encodeURIComponent(ownerId)}/followers`);
+  },
+
+  async getMyFollowing(): Promise<{
+    followingCount: number;
+    following: Array<{
+      email: string;
+      name: string;
+      username?: string;
+      role?: string;
+      followedAt: number;
+    }>;
+  }> {
+    return this.request('/api/users/me/following');
   },
 
   async toggleListingLike(stayId: string): Promise<{ isLiked: boolean; likesCount: number }> {
@@ -1865,7 +1960,7 @@ export const api = {
   async recordListingView(stayId: string, sessionId?: string): Promise<{ recorded: boolean; viewsCount: number }> {
     return this.request(`/api/listings/${encodeURIComponent(stayId)}/view`, {
       method: 'POST',
-      body: JSON.stringify({ sessionId }),
+      body: JSON.stringify({ sessionId: sessionId || getViewSessionId() }),
     });
   },
 
@@ -1877,6 +1972,13 @@ export const api = {
     viewsCount: number;
   }> {
     return this.request(`/api/listings/${encodeURIComponent(stayId)}/stats`);
+  },
+
+  async reconcileEngagement(): Promise<any> {
+    return this.request('/api/admin/engagement/reconcile', {
+      method: 'POST',
+      portalSlot: 'admin',
+    });
   },
 
   async submitPayment(paymentData: {
@@ -2191,8 +2293,11 @@ export const api = {
     });
   },
 
-  async recordPostView(id: string): Promise<{ recorded: boolean }> {
-    return this.request(`/api/posts/${id}/view`, { method: 'POST' });
+  async recordPostView(id: string, sessionId?: string): Promise<{ recorded: boolean; views?: number }> {
+    return this.request(`/api/posts/${id}/view`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: sessionId || getViewSessionId() }),
+    });
   },
 
   // Ads
@@ -2208,7 +2313,12 @@ export const api = {
   async createAd(
     data: any,
     slot?: PortalSlot
-  ): Promise<{ ad: AdRequest; walletBalance?: number; message?: string }> {
+  ): Promise<{
+    ad: AdRequest;
+    walletBalance?: number;
+    split?: { totalFee: number; adminShare: number; ownerShare: number };
+    message?: string;
+  }> {
     const headers: Record<string, string> = {};
     if (data?.idempotencyKey) {
       headers['Idempotency-Key'] = String(data.idempotencyKey);
@@ -2237,6 +2347,57 @@ export const api = {
       method: 'POST',
       portalSlot: 'admin',
       body: JSON.stringify({ reason }),
+    });
+  },
+
+  async refundAd(
+    id: string,
+    reason: string,
+    idempotencyKey?: string
+  ): Promise<{
+    ad: AdRequest;
+    refund: any;
+    adminBalance: number;
+    ownerBalance: number;
+    advertiserBalance: number;
+    deduplicated?: boolean;
+  }> {
+    return this.request(`/api/admin/ads/${encodeURIComponent(id)}/refund`, {
+      method: 'POST',
+      portalSlot: 'admin',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+      body: JSON.stringify({ reason, idempotencyKey }),
+    });
+  },
+
+  async getAdvertRevenueReport(period: 'day' | 'week' | 'month' | 'all' = 'all'): Promise<{
+    period: string;
+    totals: {
+      count: number;
+      refundedCount: number;
+      totalFeesCollected: number;
+      totalAdminShare: number;
+      totalOwnerShare: number;
+      totalRefunded: number;
+    };
+    entries: any[];
+    refunds: any[];
+  }> {
+    return this.request(`/api/admin/finance/advert-revenue?period=${encodeURIComponent(period)}`, {
+      portalSlot: 'admin',
+    });
+  },
+
+  async runAdvertPaymentCheck(): Promise<{
+    checkedAt: number;
+    totalAdverts: number;
+    anomaliesCount: number;
+    anomalies: any[];
+    totalConservationOk: boolean;
+  }> {
+    return this.request('/api/admin/finance/advert-reconciliation', {
+      method: 'POST',
+      portalSlot: 'admin',
     });
   },
 
@@ -2484,9 +2645,10 @@ export const api = {
     });
   },
 
-  async viewTripDatingProfile(id: string): Promise<{ views: number }> {
-    return this.request<{ views: number }>(`/api/trip-dating/profiles/${id}/view`, {
+  async viewTripDatingProfile(id: string, sessionId?: string): Promise<{ views: number; counted?: boolean }> {
+    return this.request<{ views: number; counted?: boolean }>(`/api/trip-dating/profiles/${id}/view`, {
       method: 'POST',
+      body: JSON.stringify({ sessionId: sessionId || getViewSessionId() }),
     });
   },
 
@@ -2669,6 +2831,41 @@ export const api = {
     if (params?.limit) sp.set('limit', String(params.limit));
     const qs = sp.toString();
     return this.request(`/api/admin/users${qs ? `?${qs}` : ''}`, { portalSlot: 'admin' });
+  },
+
+  async getAdminAuthConsistency(): Promise<{ report: AuthConsistencyReport }> {
+    return this.request('/api/admin/auth/consistency', { portalSlot: 'admin' });
+  },
+
+  async runAdminAuthRepair(dryRun = false): Promise<{ report: any }> {
+    return this.request('/api/admin/auth/consistency/repair', {
+      method: 'POST',
+      portalSlot: 'admin',
+      body: JSON.stringify({ dryRun }),
+    });
+  },
+
+  async getAdminListingVisibilityGuard(): Promise<{ report: ListingVisibilityGuardReport }> {
+    return this.request('/api/admin/listings/visibility-guard', { portalSlot: 'admin' });
+  },
+
+  async runAdminListingVisibilityGuardRepair(): Promise<{ report: ListingVisibilityGuardReport }> {
+    return this.request('/api/admin/listings/visibility-guard/repair', {
+      method: 'POST',
+      portalSlot: 'admin',
+    });
+  },
+
+  async issueAdminUserResetToken(email: string): Promise<{
+    requested: boolean;
+    expiresInMinutes: number;
+    userEmail?: string;
+    resetToken?: string;
+  }> {
+    return this.request(`/api/admin/users/${encodeURIComponent(email)}/reset-token`, {
+      method: 'POST',
+      portalSlot: 'admin',
+    });
   },
 
   // Dedicated Admin Review Queue (oldest pending first)

@@ -5,8 +5,11 @@ export interface DatabaseSchema {
   guestCredentials?: import('../types').CredentialRecord[];
   hostCredentials?: import('../types').CredentialRecord[];
   authSessions?: Record<string, import('../types').AuthSession>;
-  failedLoginAttempts?: Record<string, { count: number; updatedAt: number }>;
+  failedLoginAttempts?: Record<string, { count: number; updatedAt: number; lockedUntil?: number }>;
+  passwordResetTokens?: import('../types').PasswordResetTokenRecord[];
+  authConsistencyReport?: import('../types').AuthConsistencyReport;
   stays: import('../types').Stay[];
+  listingVisibilityGuardReport?: import('../types').ListingVisibilityGuardReport;
   bookings: import('../types').Booking[];
   reviews: import('../types').Review[];
   threads: import('../types').ChatThread[];
@@ -124,5 +127,16 @@ export interface DatabaseSchema {
     field: string;
     updatedAt: number;
   }>;
+  translationCache?: Record<string, {
+    value: string;
+    sourceHash: string;
+    language: string;
+    updatedAt: number;
+    lastUsedAt?: number;
+  }>;
+  targetLikes?: import('../types').TargetLikeRecord[];
+  targetViews?: import('../types').TargetViewRecord[];
+  advertRefunds?: import('../types').AdvertRefundRecord[];
+  engagementBaselines?: Record<string, number>;
   subscriptionNotificationKeys?: string[];
 }

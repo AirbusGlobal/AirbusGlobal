@@ -18,8 +18,15 @@ import {
   ChevronDown,
   Search,
   Wallet,
+  Languages,
+  RotateCcw,
 } from 'lucide-react';
 import { User, Currency } from '../types';
+import {
+  useTranslationContext,
+  SUPPORTED_LANGUAGES,
+  isOriginalEnglish,
+} from '../context/TranslationContext';
 
 interface HeaderProps {
   currentTab: string;
@@ -73,6 +80,17 @@ export const Header: React.FC<HeaderProps> = ({
   const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileSearchExpanded, setMobileSearchExpanded] = useState(false);
+
+  const {
+    targetLanguage,
+    showOriginal,
+    setPreferredLanguage,
+    toggleShowOriginal,
+  } = useTranslationContext();
+  const isTranslatedLang = !isOriginalEnglish(targetLanguage);
+  const isKnownLangOption = SUPPORTED_LANGUAGES.some(
+    l => l.value.toLowerCase() === targetLanguage.toLowerCase()
+  );
 
   const profileMenuRef = useRef<HTMLDivElement>(null);
   const profileButtonRef = useRef<HTMLButtonElement>(null);
@@ -266,6 +284,50 @@ export const Header: React.FC<HeaderProps> = ({
               <span>KES {(walletBalance || 0).toLocaleString()}</span>
             </button>
           )}
+
+          {/* Global Card Language & Show Original Controls */}
+          <div className="hidden lg:flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-1 px-2 py-1 rounded-full bg-stone-100 dark:bg-stone-800 border border-stone-200 dark:border-stone-700">
+              <Languages className="w-3.5 h-3.5 text-[#e4002b] shrink-0" />
+              <select
+                value={isKnownLangOption ? targetLanguage : '__custom__'}
+                onChange={e => {
+                  const val = e.target.value;
+                  if (val === '__custom__') return;
+                  setPreferredLanguage(val);
+                }}
+                aria-label="Translate cards to language"
+                title="Translate all listing cards"
+                className="bg-transparent text-stone-800 dark:text-stone-200 font-semibold text-[11px] outline-none cursor-pointer max-w-[105px]"
+              >
+                {SUPPORTED_LANGUAGES.map(opt => (
+                  <option key={opt.value} value={opt.value} className="bg-white dark:bg-[#15171e]">
+                    {opt.value === 'English' ? 'English' : opt.value}
+                  </option>
+                ))}
+                {!isKnownLangOption && (
+                  <option value="__custom__" className="bg-white dark:bg-[#15171e]">
+                    {targetLanguage}
+                  </option>
+                )}
+              </select>
+            </div>
+            {isTranslatedLang && (
+              <button
+                type="button"
+                onClick={toggleShowOriginal}
+                title={showOriginal ? `Translate back to ${targetLanguage}` : 'Show original English text'}
+                className={`px-2 py-1 rounded-full text-[11px] font-bold border transition-colors cursor-pointer flex items-center gap-1 shrink-0 ${
+                  showOriginal
+                    ? 'bg-stone-900 dark:bg-white text-white dark:text-stone-900 border-transparent'
+                    : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border-purple-300 dark:border-purple-700 hover:bg-purple-100'
+                }`}
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>{showOriginal ? 'Show translated' : 'Show original'}</span>
+              </button>
+            )}
+          </div>
 
           {/* Mobile Search Toggle Button (< md) */}
           <button
@@ -482,7 +544,7 @@ export const Header: React.FC<HeaderProps> = ({
 
                 <div className="h-px bg-stone-100 dark:bg-stone-800 my-1" />
 
-                {/* 3. Currency Selector Row */}
+                {/* 3. Currency & Card Language Selector Rows */}
                 <div className="px-3.5 py-2 flex items-center justify-between">
                   <span className="text-stone-500 font-medium">Currency</span>
                   <select
@@ -495,6 +557,45 @@ export const Header: React.FC<HeaderProps> = ({
                     <option value="USD">USD ($)</option>
                     <option value="EUR">EUR (€)</option>
                   </select>
+                </div>
+
+                <div className="px-3.5 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-stone-500 font-medium flex items-center gap-1">
+                      <Languages className="w-3.5 h-3.5 text-[#e4002b]" />
+                      <span>Language</span>
+                    </span>
+                    <select
+                      value={isKnownLangOption ? targetLanguage : '__custom__'}
+                      onChange={e => {
+                        const val = e.target.value;
+                        if (val !== '__custom__') {
+                          setPreferredLanguage(val);
+                        }
+                      }}
+                      aria-label="Preferred card language"
+                      className="bg-stone-100 dark:bg-stone-800 text-stone-800 dark:text-stone-200 font-semibold px-2 py-1 rounded-lg border border-stone-200 dark:border-stone-700 outline-none text-xs cursor-pointer max-w-[130px]"
+                    >
+                      {SUPPORTED_LANGUAGES.map(opt => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                      {!isKnownLangOption && (
+                        <option value="__custom__">{targetLanguage}</option>
+                      )}
+                    </select>
+                  </div>
+                  {isTranslatedLang && (
+                    <button
+                      type="button"
+                      onClick={toggleShowOriginal}
+                      className="w-full py-1 px-2 rounded-lg bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 text-purple-700 dark:text-purple-300 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>{showOriginal ? `Translate to ${targetLanguage}` : 'Show original'}</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* 4. Settings & Log Out (if logged in) */}
@@ -689,7 +790,7 @@ export const Header: React.FC<HeaderProps> = ({
 
           <div className="h-px bg-stone-100 dark:bg-stone-800 my-1" />
 
-          {/* Currency picker on mobile */}
+          {/* Currency & Card Language pickers on mobile */}
           <div className="flex items-center justify-between py-1">
             <span className="text-xs text-stone-500">Currency</span>
             <select
@@ -701,6 +802,42 @@ export const Header: React.FC<HeaderProps> = ({
               <option value="USD">USD ($)</option>
               <option value="EUR">EUR (€)</option>
             </select>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 py-1">
+            <span className="text-xs text-stone-500 flex items-center gap-1">
+              <Languages className="w-3.5 h-3.5 text-[#e4002b]" />
+              <span>Translate Cards</span>
+            </span>
+            <div className="flex items-center gap-1.5">
+              <select
+                value={isKnownLangOption ? targetLanguage : '__custom__'}
+                onChange={e => {
+                  const val = e.target.value;
+                  if (val !== '__custom__') setPreferredLanguage(val);
+                }}
+                aria-label="Mobile preferred language"
+                className="bg-stone-100 dark:bg-stone-800 text-stone-800 dark:text-stone-200 font-semibold px-2.5 py-1 rounded-lg text-xs max-w-[140px]"
+              >
+                {SUPPORTED_LANGUAGES.map(opt => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+                {!isKnownLangOption && (
+                  <option value="__custom__">{targetLanguage}</option>
+                )}
+              </select>
+              {isTranslatedLang && (
+                <button
+                  type="button"
+                  onClick={toggleShowOriginal}
+                  className="px-2 py-1 rounded-lg bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 text-[11px] font-bold"
+                >
+                  {showOriginal ? 'Translate' : 'Original'}
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="h-px bg-stone-100 dark:bg-stone-800 my-1" />

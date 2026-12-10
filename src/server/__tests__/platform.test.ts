@@ -585,9 +585,25 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
       body: { action: 'approve' },
     });
 
-    // Non-Plus guest cannot see Plus stay in feed, collection, or missed SSE
+    // Non-Plus guest sees approved Plus card in feed with plusLocked=true & redacted contact, while booking & Plus collection stay locked
     const guestFeed = await apiJson<{ stays: any[] }>('/api/stays?limit=50', { token: guestToken });
-    assert.equal(guestFeed.data.stays.some(s => s.id === plusStay.id), false);
+    const feedPlusCard = guestFeed.data.stays.find(s => s.id === plusStay.id);
+    assert.ok(feedPlusCard, 'Approved AirBus Plus card must be visible on the public feed');
+    assert.equal(feedPlusCard.plusLocked, true);
+    assert.equal(feedPlusCard.whatsapp, undefined);
+    assert.equal(feedPlusCard.hostPhone, undefined);
+
+    const lockedBooking = await apiJson<{ error: string }>('/api/bookings', {
+      method: 'POST',
+      token: guestToken,
+      body: {
+        stayId: plusStay.id,
+        checkIn: new Date(Date.now() + 10 * 86400_000).toISOString().slice(0, 10),
+        checkOut: new Date(Date.now() + 12 * 86400_000).toISOString().slice(0, 10),
+        guests: 2,
+      },
+    });
+    assert.equal(lockedBooking.status, 403);
 
     const plusLocked = await apiJson<{ locked: boolean; stays: any[] }>('/api/collections/plus', {
       token: guestToken,
@@ -600,9 +616,11 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
       `/api/realtime/feed/missed?since=${plusApproveTs}`,
       { token: guestToken }
     );
-    assert.equal(missedNonPlus.data.events.some(e => e.item?.id === plusStay.id), false);
+    const missedPlusEvt = missedNonPlus.data.events.find(e => e.item?.id === plusStay.id);
+    assert.ok(missedPlusEvt, 'Approved Plus card must appear in SSE missed replay with masked VVVIP lock');
+    assert.equal(missedPlusEvt?.item?.plusLocked, true);
 
-    // Guest upgrades via Ksh 3,500 Wallet payment -> gains immediate access
+    // Guest upgrades via Ksh 3,500 Wallet payment -> gains immediate full access
     const upgradeRes = await apiJson<{ user: any; walletBalance: number }>('/api/collections/vvvip/upgrade', {
       method: 'POST',
       token: guestToken,
@@ -610,6 +628,10 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
     });
     assert.equal(upgradeRes.status, 200);
     assert.equal(upgradeRes.data.user.isVVVIP, true);
+
+    const guestFeedUnlocked = await apiJson<{ stays: any[] }>('/api/stays?limit=50', { token: guestToken });
+    const unlockedFeedCard = guestFeedUnlocked.data.stays.find(s => s.id === plusStay.id);
+    assert.equal(unlockedFeedCard?.plusLocked, false);
 
     const plusUnlocked = await apiJson<{ locked: boolean; stays: any[] }>('/api/collections/plus', {
       token: guestToken,
@@ -2548,9 +2570,9 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
     assert.equal(createAdRes.data.ad.amount_paid, 300);
     assert.ok(createAdRes.data.ad.end_at > createAdRes.data.ad.start_at);
     assert.equal(createAdRes.data.ad.end_at - createAdRes.data.ad.start_at, 3 * 864e5);
-    assert.equal(createAdRes.data.walletBalance, hostBalStart - 300);
-    assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart - 300);
-    assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart + 300);
+    assert.equal(createAdRes.data.walletBalance, hostBalStart - 150);
+    assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart - 150);
+    assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart + 150);
 
     // Duplicate idempotency retry does NOT double charge
     const dupAdRes = await apiJson<{ ad: any }>('/api/ads', {
@@ -2565,15 +2587,16 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
     });
     assert.ok(dupAdRes.status === 200 || dupAdRes.status === 201);
     assert.equal(dupAdRes.data.ad.id, adId);
-    assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart - 300);
-    assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart + 300);
+    assert.equal(db.getWalletBalance('owner@airbus.ke'), hostBalStart - 150);
+    assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart + 150);
 
-    // Check host expense tx & admin Advert fee entry
+    // Check host expense tx (-300), explicit 50% owner earnings tx (+150), & admin Advert fee entry (+150)
     const hostWalletRes = await apiJson<{ transactions: any[] }>('/api/wallet', { token: hostToken });
     assert.ok(hostWalletRes.data.transactions.some(t => t.advertId === adId && t.direction === 'debit' && t.amount === 300));
+    assert.ok(hostWalletRes.data.transactions.some(t => t.advertId === adId && t.direction === 'credit' && t.amount === 150));
     const adminWalletRes = await apiJson<{ entries: any[] }>('/api/admin/wallet/ledger?purpose=ADVERTISING', { token: adminToken });
     assert.equal(adminWalletRes.status, 200);
-    assert.ok(adminWalletRes.data.entries.some(e => e.subPurpose === 'Advert fee' && e.amount === 300));
+    assert.ok(adminWalletRes.data.entries.some(e => String(e.subPurpose || '').startsWith('Advert fee') && e.amount === 150));
 
     // 3. Strict duration expiry notifies host; extending activates immediately when wallet has balance
     const adRef = (db as any).data.adRequests.find((a: any) => a.id === adId)!;
@@ -2671,8 +2694,9 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
     (db as any).data.wallets['guest@airbus.ke'] = fundedWallet.balance;
     const fundedGuestBal = fundedWallet.balance;
     const adminBalStart = db.getWalletBalance('admin@airbus.ke');
+    const dubaiOwnerBalStart = db.getWalletBalance('owner@airbus.ke');
 
-    // 2. Pay with wallet (payNow: true) for s_ww_3 -> debits advertiser, credits Admin Wallet as income, activates strictly on s_ww_3 & its Shorts
+    // 2. Pay with wallet (payNow: true) for s_ww_3 -> debits advertiser (-300), splits 50% Admin (+150) & 50% Listing Owner (+150), activates strictly on s_ww_3 & its Shorts
     const idemKey = `ad_dubai_${now}`;
     const payRes = await apiJson<{ ad: any; walletBalance: number }>('/api/ads', {
       method: 'POST',
@@ -2695,12 +2719,13 @@ describe('AirBus Platform End-to-End Integrity Suite', () => {
     assert.equal(payRes.data.ad.amount_paid, 300);
     assert.equal(payRes.data.walletBalance, fundedGuestBal - 300);
     assert.equal(db.getWalletBalance('guest@airbus.ke'), fundedGuestBal - 300);
-    assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart + 300);
+    assert.equal(db.getWalletBalance('admin@airbus.ke'), adminBalStart + 150);
+    assert.equal(db.getWalletBalance('owner@airbus.ke'), dubaiOwnerBalStart + 150);
 
-    // Admin wallet income entry verified
+    // Admin wallet income entry verified (50% share = KES 150)
     const adminLedger = await apiJson<{ entries: any[] }>('/api/admin/wallet/ledger?purpose=ADVERTISING', { token: adminToken });
     assert.equal(adminLedger.status, 200);
-    assert.ok(adminLedger.data.entries.some(e => e.subPurpose === 'Advert fee' && e.amount === 300 && e.description.includes('Dubai Yacht Charter VIP')));
+    assert.ok(adminLedger.data.entries.some(e => String(e.subPurpose || '').startsWith('Advert fee') && e.amount === 150 && e.description.includes('Dubai Yacht Charter VIP')));
 
     // 3. Strict scoping on GET /api/stays: present ONLY on s_ww_3 footer, absent from every other listing
     const feedRes = await apiJson<{ stays: any[] }>('/api/stays?limit=50');

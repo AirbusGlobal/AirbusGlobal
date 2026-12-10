@@ -153,12 +153,12 @@ export const AdvertModal: React.FC<AdvertModalProps> = ({
             </div>
             <h4 className="text-base font-bold text-stone-900 dark:text-white">Advert Active on Footer &amp; Related Shorts!</h4>
             <p className="text-xs text-stone-600 dark:text-stone-400 max-w-sm mx-auto leading-relaxed">
-              <span className="font-bold text-stone-900 dark:text-white">KES {totalAmount.toLocaleString()}</span> was paid from your AirBus Wallet to AirBus Admin income. Your advert is now live strictly on the footer of{' '}
+              <span className="font-bold text-stone-900 dark:text-white">KES {totalAmount.toLocaleString()}</span> was paid from your AirBus Wallet (split 50% AirBus Admin · 50% Listing Owner). Your advert is now live strictly on the footer of{' '}
               <span className="font-semibold text-stone-900 dark:text-white">{stayTitle || 'this listing'}</span> and its related Short videos for {days} {days === 1 ? 'day' : 'days'}, and will remove itself automatically upon expiry.
             </p>
             <div className="p-3 bg-stone-50 dark:bg-stone-900 rounded-2xl border border-stone-200 dark:border-stone-800 text-xs text-stone-500 space-y-1 text-left">
               <div className="flex justify-between">
-                <span>Advert Fee Paid (Wallet → Admin):</span>
+                <span>Advert Fee Paid (50% Admin · 50% Owner):</span>
                 <span className="font-bold text-stone-900 dark:text-white">KES {totalAmount.toLocaleString()}</span>
               </div>
               <div className="flex justify-between">
@@ -304,7 +304,7 @@ export const AdvertModal: React.FC<AdvertModalProps> = ({
               <div className="flex items-center gap-1.5 text-[11px] text-stone-600 dark:text-stone-400 pt-1 border-t border-purple-500/20">
                 <Clock className="w-3.5 h-3.5 text-purple-500 shrink-0" />
                 <span>
-                  Paid from your wallet to Admin income. Automatically removed after {days} {days === 1 ? 'day' : 'days'}.
+                  Paid from your wallet (50% Admin · 50% Listing Owner). Automatically removed after {days} {days === 1 ? 'day' : 'days'}.
                 </span>
               </div>
             </div>

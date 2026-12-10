@@ -26,6 +26,8 @@ import {
   WalletYearArchive,
   AdminWalletRollupBucket,
   AdminWalletPurpose,
+  AuthConsistencyReport,
+  ListingVisibilityGuardReport,
 } from '../types';
 import {
   ShieldCheck,
@@ -81,6 +83,7 @@ import { api } from '../api';
 import { ListingMediaViewer } from './ListingMediaViewer';
 import { SharedVideoPlayer } from './shared/SharedVideoPlayer';
 import { formatEATDateTime } from '../utils/time';
+import { formatCount } from '../utils/formatCount';
 import { MPESA_CONFIG, PaymentStatus, isDepositRecord } from '../shared/paymentConstants';
 import { AdminSubTab, getAdminPortalHref, isAdminRoute } from '../config/adminRoute';
 
@@ -281,6 +284,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [userTotalPages, setUserTotalPages] = useState(1);
   const [userTotalMatched, setUserTotalMatched] = useState(users.length);
   const [usersLoading, setUsersLoading] = useState(false);
+  const [authConsistency, setAuthConsistency] = useState<AuthConsistencyReport | null>(null);
+  const [authRepairing, setAuthRepairing] = useState(false);
+  const [visibilityGuard, setVisibilityGuard] = useState<ListingVisibilityGuardReport | null>(null);
+  const [visibilityRepairing, setVisibilityRepairing] = useState(false);
 
   // Live Sync Stats
   const [liveCounts, setLiveCounts] = useState<{
@@ -441,6 +448,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   });
   const [specialRefundBusy, setSpecialRefundBusy] = useState<boolean>(false);
   const [specialRefundError, setSpecialRefundError] = useState<string | null>(null);
+  const [advertRevenuePeriod, setAdvertRevenuePeriod] = useState<'day' | 'week' | 'month' | 'all'>('all');
+  const [advertRevenueReport, setAdvertRevenueReport] = useState<Awaited<ReturnType<typeof api.getAdvertRevenueReport>> | null>(null);
+  const [advertRevenueLoading, setAdvertRevenueLoading] = useState(false);
+  const [advertCheckBusy, setAdvertCheckBusy] = useState(false);
+  const [advertCheckResult, setAdvertCheckResult] = useState<Awaited<ReturnType<typeof api.runAdvertPaymentCheck>> | null>(null);
+  const [refundingAdId, setRefundingAdId] = useState<string | null>(null);
   const [adminWalletsData, setAdminWalletsData] = useState<{
     guestWallets: Array<{
       email: string;
@@ -660,6 +673,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (res?.counts) setAdminUsersCounts(res.counts);
       if (typeof res?.totalPages === 'number') setUserTotalPages(Math.max(1, res.totalPages));
       if (typeof res?.total === 'number') setUserTotalMatched(res.total);
+      try {
+        const consRes = await api.getAdminAuthConsistency();
+        if (consRes?.report) setAuthConsistency(consRes.report);
+      } catch {
+        // non-blocking consistency check
+      }
     } catch {
       // keep prior state on transient error
     } finally {
@@ -743,12 +762,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const loadAdvertRevenueReport = async (period: 'day' | 'week' | 'month' | 'all' = advertRevenuePeriod) => {
+    if (!adminUser || adminUser.role !== 'admin' || !api.getToken('admin')) return;
+    setAdvertRevenueLoading(true);
+    try {
+      const rep = await api.getAdvertRevenueReport(period);
+      setAdvertRevenueReport(rep);
+    } catch {
+      // ignore transient error
+    } finally {
+      setAdvertRevenueLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (!adminUser || adminUser.role !== 'admin' || !api.getToken('admin')) return;
     if (tab === 'treasury') {
       loadAdminWalletAnalytics();
+      loadAdvertRevenueReport(advertRevenuePeriod);
     }
-  }, [tab, awGranularity, awFiscalYear, awFrom, awTo, awPurpose, awRole, awKind, awSearch, awPage, adminUser?.role]);
+  }, [tab, awGranularity, awFiscalYear, awFrom, awTo, awPurpose, awRole, awKind, awSearch, awPage, advertRevenuePeriod, adminUser?.role]);
 
   const loadAdminPayments = async (overridePage?: number) => {
     if (!adminUser || adminUser.role !== 'admin' || !api.getToken('admin')) return;
@@ -851,6 +884,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (res) setIncomeReport(res);
     }).catch(() => {});
     loadAdminWalletAnalytics();
+    loadAdvertRevenueReport(advertRevenuePeriod);
     api.getAdminTripDatingRequests().then(res => setDatingRequests(Array.isArray(res?.requests) ? res.requests : [])).catch(() => {});
     api.getAdminTripDatingStats().then(res => {
       if (res?.stats) setDatingStats(res.stats);
@@ -1005,6 +1039,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     if (tab === 'review-queue') {
       refreshReviewQueue();
+    }
+    if (tab === 'listings' || tab === 'review-queue') {
+      api.getAdminListingVisibilityGuard().then(res => {
+        if (res?.report) setVisibilityGuard(res.report);
+      }).catch(() => {});
     }
     if (tab === 'users') {
       loadAdminUsers();
@@ -3302,7 +3341,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span className="text-[10px] uppercase font-bold text-stone-400 block">Total Ad Views</span>
               <span className="text-base font-black text-blue-600 dark:text-blue-400 flex items-center gap-1">
                 <Eye className="w-4 h-4" />
-                <span>{ads.reduce((acc, a) => acc + (a.views || 0), 0).toLocaleString()}</span>
+                <span>{formatCount(ads.reduce((acc, a) => acc + (a.views || 0), 0))}</span>
               </span>
             </div>
           </div>
@@ -4548,6 +4587,190 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
 
+          {/* Advert Fee Revenue Report (50/50 Split: Admin & Listing Owner) + Reconciliation Check */}
+          <div className="p-5 sm:p-6 bg-white dark:bg-[#15171e] rounded-3xl border border-stone-200 dark:border-stone-800 shadow-sm space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-extrabold text-stone-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
+                  <Megaphone className="w-4 h-4 text-[#ff2e93]" />
+                  <span>Advert Revenue Report (50% Admin · 50% Listing Owner)</span>
+                </h4>
+                <p className="text-[11px] text-stone-500">
+                  Every paid listing advert splits KES fees 50/50 between Admin and the carrying Listing Owner, with full refund &amp; balance reconciliation.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center bg-stone-100 dark:bg-stone-900 p-1 rounded-xl border border-stone-200 dark:border-stone-800 text-xs">
+                  {(['day', 'week', 'month', 'all'] as const).map(p => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setAdvertRevenuePeriod(p)}
+                      className={`px-2.5 py-1 rounded-lg font-bold capitalize cursor-pointer ${
+                        advertRevenuePeriod === p
+                          ? 'bg-[#ff2e93] text-white'
+                          : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {p}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  disabled={advertCheckBusy}
+                  onClick={async () => {
+                    setAdvertCheckBusy(true);
+                    try {
+                      const res = await api.runAdvertPaymentCheck();
+                      setAdvertCheckResult(res);
+                      showToast?.(
+                        res.anomaliesCount === 0
+                          ? 'All advert payments balanced — 0 anomalies.'
+                          : `Reconciliation found ${res.anomaliesCount} anomaly(s).`
+                      );
+                    } catch (err: any) {
+                      showToast?.(err?.message || 'Payment check failed.');
+                    } finally {
+                      setAdvertCheckBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-stone-900 dark:bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 hover:opacity-95 disabled:opacity-50 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>{advertCheckBusy ? 'Checking...' : 'Check payments'}</span>
+                </button>
+              </div>
+            </div>
+
+            {advertCheckResult && (
+              <div
+                className={`p-3 rounded-2xl text-xs border flex flex-wrap items-center justify-between gap-2 ${
+                  advertCheckResult.anomaliesCount === 0 && advertCheckResult.totalConservationOk
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                    : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                }`}
+              >
+                <span className="font-bold">
+                  {advertCheckResult.anomaliesCount === 0 && advertCheckResult.totalConservationOk
+                    ? `Checked ${advertCheckResult.totalAdverts} adverts — 0 anomalies, money conservation verified.`
+                    : `Found ${advertCheckResult.anomaliesCount} anomaly(s) across ${advertCheckResult.totalAdverts} adverts.`}
+                </span>
+                <span className="text-[10px] opacity-80">
+                  Checked {formatEATDateTime(advertCheckResult.checkedAt)}
+                </span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200 dark:border-stone-800">
+                <span className="text-[10px] uppercase font-bold text-stone-400 block">Total Fees Collected</span>
+                <span className="text-lg font-black text-stone-900 dark:text-white font-mono">
+                  KES {(advertRevenueReport?.totals?.totalFeesCollected || 0).toLocaleString()}
+                </span>
+              </div>
+              <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200 dark:border-stone-800">
+                <span className="text-[10px] uppercase font-bold text-stone-400 block">Admin 50% Share</span>
+                <span className="text-lg font-black text-purple-600 dark:text-purple-400 font-mono">
+                  KES {(advertRevenueReport?.totals?.totalAdminShare || 0).toLocaleString()}
+                </span>
+              </div>
+              <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200 dark:border-stone-800">
+                <span className="text-[10px] uppercase font-bold text-stone-400 block">Listing Owners 50% Share</span>
+                <span className="text-lg font-black text-emerald-600 dark:text-emerald-400 font-mono">
+                  KES {(advertRevenueReport?.totals?.totalOwnerShare || 0).toLocaleString()}
+                </span>
+              </div>
+              <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200 dark:border-stone-800">
+                <span className="text-[10px] uppercase font-bold text-stone-400 block">Refunded ({advertRevenueReport?.totals?.refundedCount || 0})</span>
+                <span className="text-lg font-black text-rose-600 dark:text-rose-400 font-mono">
+                  KES {(advertRevenueReport?.totals?.totalRefunded || 0).toLocaleString()}
+                </span>
+              </div>
+            </div>
+
+            {advertRevenueLoading ? (
+              <div className="py-6 text-center text-xs text-stone-400">Loading advert split report...</div>
+            ) : !advertRevenueReport || advertRevenueReport.entries.length === 0 ? (
+              <div className="p-6 text-center rounded-2xl bg-stone-50 dark:bg-stone-900/50 text-xs text-stone-400">
+                No paid adverts recorded in this period yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-2xl border border-stone-200 dark:border-stone-800">
+                <table className="w-full text-left text-xs min-w-[720px]">
+                  <thead className="bg-stone-50 dark:bg-stone-900 text-stone-500 uppercase text-[10px]">
+                    <tr>
+                      <th className="px-3 py-2">Advert &amp; Carrying Listing</th>
+                      <th className="px-3 py-2">Listing Owner</th>
+                      <th className="px-3 py-2 text-right">Total Fee</th>
+                      <th className="px-3 py-2 text-right">Admin 50%</th>
+                      <th className="px-3 py-2 text-right">Owner 50%</th>
+                      <th className="px-3 py-2">Status</th>
+                      <th className="px-3 py-2 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
+                    {advertRevenueReport.entries.slice(0, 25).map((entry: any) => (
+                      <tr key={entry.adId} className="hover:bg-stone-50 dark:hover:bg-stone-900/40">
+                        <td className="px-3 py-2.5">
+                          <div className="font-bold text-stone-900 dark:text-white truncate max-w-[200px]">{entry.title}</div>
+                          <div className="text-[10px] text-stone-500 font-mono">{entry.stayTitle || entry.stayId}</div>
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-stone-600 dark:text-stone-300">
+                          {entry.ownerEmail || '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-stone-900 dark:text-white">
+                          KES {Number(entry.fee || 0).toLocaleString()}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-purple-600 dark:text-purple-400">
+                          KES {Number(entry.adminShare || 0).toLocaleString()}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                          KES {Number(entry.ownerShare || 0).toLocaleString()}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              entry.refundedAt
+                                ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                                : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            }`}
+                          >
+                            {entry.refundedAt ? 'Refunded' : entry.status || 'Paid'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
+                          {!entry.refundedAt && (
+                            <button
+                              type="button"
+                              disabled={refundingAdId === entry.adId}
+                              onClick={async () => {
+                                setRefundingAdId(entry.adId);
+                                try {
+                                  await api.refundAd(entry.adId, 'Admin-initiated advert refund reversal');
+                                  showToast?.('Advert fee refunded and split reversed.');
+                                  loadAdvertRevenueReport(advertRevenuePeriod);
+                                  loadAdminData();
+                                } catch (err: any) {
+                                  showToast?.(err?.message || 'Could not refund advert.');
+                                } finally {
+                                  setRefundingAdId(null);
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-full bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[11px] font-bold hover:bg-rose-100 cursor-pointer disabled:opacity-50"
+                            >
+                              {refundingAdId === entry.adId ? 'Refunding...' : 'Refund'}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
           {/* Searchable, Filterable & Paginated Admin Wallet Ledger */}
           <div className="p-5 sm:p-6 bg-white dark:bg-[#15171e] rounded-3xl border border-stone-200 dark:border-stone-800 shadow-sm space-y-4">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -4810,7 +5033,52 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* TAB 2: LISTINGS MODERATION */}
       {tab === 'listings' && (
         <div className="space-y-4">
-          <h3 className="text-base font-bold text-stone-900 dark:text-white">All Stays on AirBus</h3>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h3 className="text-base font-bold text-stone-900 dark:text-white">All Stays on AirBus</h3>
+          </div>
+          {visibilityGuard && (
+            <div
+              className={`p-3 rounded-2xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs ${
+                visibilityGuard.hiddenApprovedCount > 0 || visibilityGuard.driftCount > 0
+                  ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200'
+                  : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {visibilityGuard.hiddenApprovedCount > 0 || visibilityGuard.driftCount > 0 ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                )}
+                <span>
+                  {visibilityGuard.hiddenApprovedCount > 0 || visibilityGuard.driftCount > 0
+                    ? `Visibility Guard Alert: ${visibilityGuard.driftCount} approved listing issue(s), ${visibilityGuard.hiddenApprovedCount} missing from public feed.`
+                    : `Public Visibility Healthy: All ${visibilityGuard.approvedStays} approved listing(s) visible on public feed.`}
+                </span>
+              </div>
+              {(visibilityGuard.hiddenApprovedCount > 0 || visibilityGuard.driftCount > 0) && (
+                <button
+                  type="button"
+                  disabled={visibilityRepairing}
+                  onClick={async () => {
+                    setVisibilityRepairing(true);
+                    try {
+                      const res = await api.runAdminListingVisibilityGuardRepair();
+                      setVisibilityGuard(res.report);
+                      showToast?.(`Repaired ${res.report.repairedCount} approved listing(s) to public feed.`);
+                    } catch (err: any) {
+                      showToast?.(err?.message || 'Visibility guard repair failed.');
+                    } finally {
+                      setVisibilityRepairing(false);
+                    }
+                  }}
+                  className="px-3 py-1 rounded-full bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {visibilityRepairing ? 'Repairing...' : 'Repair Public Visibility'}
+                </button>
+              )}
+            </div>
+          )}
           <div className="space-y-3">
             {stays.map(s => {
               const hostUser = users.find(u => u.email === s.ownerEmail);
@@ -5627,6 +5895,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <span>{usersLoading ? 'Refreshing...' : 'Refresh'}</span>
               </button>
             </div>
+
+            {authConsistency && (
+              <div
+                className={`p-3 rounded-2xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs ${
+                  authConsistency.totalIssues > 0
+                    ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200'
+                    : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {authConsistency.totalIssues > 0 ? (
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  <span>
+                    {authConsistency.totalIssues > 0
+                      ? `Auth Sync Alert: ${authConsistency.totalIssues} account issue(s) found (${authConsistency.orphanCredentials} orphan cred, ${authConsistency.hashMismatches} hash mismatch, ${authConsistency.missingOrCorruptedHashes} reset-flagged).`
+                      : `Auth Sync Healthy: ${authConsistency.totalUsers} account(s) verified with consistent credentials.`}
+                  </span>
+                </div>
+                {authConsistency.totalIssues > 0 && (
+                  <button
+                    type="button"
+                    disabled={authRepairing}
+                    onClick={async () => {
+                      setAuthRepairing(true);
+                      try {
+                        await api.runAdminAuthRepair(false);
+                        showToast?.('Account credentials synchronized.');
+                        await loadAdminUsers();
+                      } catch (err: any) {
+                        showToast?.(err?.message || 'Auth sync repair failed.');
+                      } finally {
+                        setAuthRepairing(false);
+                      }
+                    }}
+                    className="px-3 py-1 rounded-full bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    {authRepairing ? 'Repairing...' : 'Repair Auth Sync'}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="space-y-3">

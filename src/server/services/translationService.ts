@@ -1,3 +1,7 @@
+import crypto from 'crypto';
+import { GoogleGenAI, Type } from '@google/genai';
+import { logger } from './ops';
+
 export interface StayTranslationPayload {
   title: string;
   location: string;
@@ -15,7 +19,8 @@ export interface StayTranslationPayload {
 
 export interface TranslationOutcome {
   language: string;
-  engine: 'offline-dictionary' | 'free-open-translator' | 'hybrid-free';
+  rtl?: boolean;
+  engine: 'offline-dictionary' | 'free-open-translator' | 'hybrid-free' | 'gemini-server' | 'db-cache';
   translated: StayTranslationPayload;
 }
 
@@ -23,6 +28,7 @@ export interface LanguageMeta {
   canonical: string;
   isoCode: string | null; // null for regional languages handled by local dictionary
   dictKey: LocalDictLang | null;
+  rtl?: boolean;
 }
 
 export type LocalDictLang =
@@ -222,7 +228,16 @@ const LANGUAGE_ALIASES: Record<string, LanguageMeta> = {
 
   luganda: { canonical: 'Luganda', isoCode: 'lg', dictKey: null },
   lg: { canonical: 'Luganda', isoCode: 'lg', dictKey: null },
+
+  persian: { canonical: 'Persian', isoCode: 'fa', dictKey: null, rtl: true },
+  farsi: { canonical: 'Persian', isoCode: 'fa', dictKey: null, rtl: true },
+  fa: { canonical: 'Persian', isoCode: 'fa', dictKey: null, rtl: true },
+
+  urdu: { canonical: 'Urdu', isoCode: 'ur', dictKey: null, rtl: true },
+  ur: { canonical: 'Urdu', isoCode: 'ur', dictKey: null, rtl: true },
 };
+
+const RTL_ISO_CODES = new Set(['ar', 'iw', 'he', 'fa', 'ur', 'ps', 'sd', 'ug', 'yi']);
 
 export function isEnglishLanguage(raw: string): boolean {
   const lower = String(raw || '').trim().toLowerCase();
@@ -238,15 +253,29 @@ export function resolveLanguageMeta(raw: string): LanguageMeta {
   const trimmed = String(raw || '').trim();
   const lower = trimmed.toLowerCase();
   const matched = LANGUAGE_ALIASES[lower];
-  if (matched) return matched;
+  if (matched) {
+    return {
+      ...matched,
+      rtl: Boolean(matched.rtl || (matched.isoCode && RTL_ISO_CODES.has(matched.isoCode.toLowerCase()))),
+    };
+  }
 
   const isoCandidate = /^[a-z]{2}(?:-[a-z]{2})?$/i.test(trimmed) ? lower : null;
   const titled = trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  const rtl = Boolean(
+    (isoCandidate && RTL_ISO_CODES.has(isoCandidate.split('-')[0])) ||
+      ['arabic', 'hebrew', 'persian', 'farsi', 'urdu'].includes(lower)
+  );
   return {
     canonical: titled,
     isoCode: isoCandidate,
     dictKey: null,
+    rtl,
   };
+}
+
+export function isRtlLanguage(raw: string): boolean {
+  return Boolean(resolveLanguageMeta(raw).rtl);
 }
 
 // ============================================================================
@@ -256,6 +285,51 @@ export function resolveLanguageMeta(raw: string): LanguageMeta {
 type LangEntryMap = Record<LocalDictLang, string>;
 
 const EXACT_PHRASES: Record<string, Partial<LangEntryMap>> = {
+  'book now': {
+    sw: 'Weka nafasi sasa', fr: 'Réserver', es: 'Reservar ahora', ar: 'احجز الآن', zh: '立即预订', de: 'Jetzt buchen', pt: 'Reservar agora', it: 'Prenota ora', ja: '今すぐ予約', hi: 'अभी बुक करें', so: 'Hadda Ballanso', ki: 'Iga mũbango rĩu', luo: 'Kanonok koro',
+  },
+  availability: {
+    sw: 'Upatikanaji', fr: 'Disponibilité', es: 'Disponibilidad', ar: 'التوفر', zh: '查看房态', de: 'Verfügbarkeit', pt: 'Disponibilidade', it: 'Disponibilità', ja: '空室状況', hi: 'उपलब्धता', so: 'Helitaanka', ki: 'Ũrĩa kũrĩ', luo: 'Neno ka nitiere',
+  },
+  'chat host': {
+    sw: 'Zungumza na mwenyeji', fr: 'Contacter l’hôte', es: 'Chatear con anfitrión', ar: 'دردشة مع المضيف', zh: '联系房东', de: 'Gastgeber fragen', pt: 'Falar com anfitrião', it: 'Chatta con l’host', ja: 'ホストとチャット', hi: 'मेज़बान से चैट करें', so: 'La hadal martigeliyaha', ki: 'Aria na mwene nyũmba', luo: 'Los gi wuon ot',
+  },
+  negotiate: {
+    sw: 'Jadili bei', fr: 'Négocier', es: 'Negociar', ar: 'تفاوض', zh: '议价', de: 'Verhandeln', pt: 'Negociar', it: 'Tratta prezzo', ja: '価格交渉', hi: 'मोलभाव करें', so: 'Wada hadal', ki: 'Arĩrĩria thogora', luo: 'Wuo e wi nengo',
+  },
+  'book direct on whatsapp': {
+    sw: 'Weka nafasi moja kwa moja WhatsApp', fr: 'Réserver sur WhatsApp', es: 'Reservar directo por WhatsApp', ar: 'احجز مباشرة عبر واتساب', zh: '通过WhatsApp直接预订', de: 'Direkt über WhatsApp buchen', pt: 'Reservar no WhatsApp', it: 'Prenota su WhatsApp', ja: 'WhatsAppで直接予約', hi: 'WhatsApp पर सीधे बुक करें', so: 'Toos uga qabso WhatsApp', ki: 'Iga mũbango WhatsApp', luo: 'Kanonok e WhatsApp',
+  },
+  'airbus verified': {
+    sw: 'Imethibitishwa na AirBus', fr: 'Vérifié AirBus', es: 'Verificado por AirBus', ar: 'موثق من AirBus', zh: 'AirBus 已认证', de: 'AirBus Geprüft', pt: 'Verificado AirBus', it: 'Verificato AirBus', ja: 'AirBus 認証済み', hi: 'AirBus सत्यापित', so: 'La xaqiijiyay AirBus', ki: 'Mũthĩtĩkie nĩ AirBus', luo: 'AirBus Oyiego',
+  },
+  superhost: {
+    sw: 'Mwenyeji Bora', fr: 'Superhôte', es: 'Superanfitrión', ar: 'مضيف متميز', zh: '超赞房东', de: 'Superhost', pt: 'Superhost', it: 'Superhost', ja: 'スーパーホスト', hi: 'सुपरहॉस्ट', so: 'Martigeliye Sare', ki: 'Mwene nyũmba Mũnene', luo: 'Wuon ot Maber',
+  },
+  'promoted boost': {
+    sw: 'Tangazo Maalum', fr: 'Annonce mise en avant', es: 'Anuncio promocionado', ar: 'إعلان مُروَّج', zh: '精选推广', de: 'Hervorgehoben', pt: 'Em destaque', it: 'In evidenza', ja: 'プロモーション中', hi: 'प्रचारित', so: 'La xayaysiiyay', ki: 'Kũmenyithanio', luo: 'Moland e nying',
+  },
+  follow: {
+    sw: 'Fuata', fr: 'Suivre', es: 'Seguir', ar: 'متابعة', zh: '关注', de: 'Folgen', pt: 'Seguir', it: 'Segui', ja: 'フォロー', hi: 'फ़ॉलो करें', so: 'Raac', ki: 'Rũmĩrĩra', luo: 'Luw',
+  },
+  following: {
+    sw: 'Unafuata', fr: 'Abonné', es: 'Siguiendo', ar: 'تتابع', zh: '已关注', de: 'Folge ich', pt: 'Seguindo', it: 'Seguito', ja: 'フォロー中', hi: 'फ़ॉलो कर रहे हैं', so: 'Waad raacdaa', ki: 'Nĩũrũmĩrĩire', luo: 'Iluwo',
+  },
+  visit: {
+    sw: 'Tembelea', fr: 'Visiter', es: 'Visitar', ar: 'زيارة', zh: '访问', de: 'Besuchen', pt: 'Visitar', it: 'Visita', ja: '詳細を見る', hi: 'देखें', so: 'Booqo', ki: 'Ceera', luo: 'Lim',
+  },
+  call: {
+    sw: 'Piga simu', fr: 'Appeler', es: 'Llamar', ar: 'اتصل', zh: '致电', de: 'Anrufen', pt: 'Ligar', it: 'Chiama', ja: '電話する', hi: 'कॉल करें', so: 'Wac', ki: 'Hũũra thimũ', luo: 'Goyo simo',
+  },
+  from: {
+    sw: 'kutoka', fr: 'à partir de', es: 'desde', ar: 'ابتداءً من', zh: '起价', de: 'ab', pt: 'a partir de', it: 'da', ja: '最安', hi: 'शुरुआत', so: 'laga bilaabo', ki: 'kuuma', luo: 'chakre',
+  },
+  new: {
+    sw: 'MPYA', fr: 'NOUVEAU', es: 'NUEVO', ar: 'جديد', zh: '新上线', de: 'NEU', pt: 'NOVO', it: 'NUOVO', ja: '新着', hi: 'नया', so: 'CUSUB', ki: 'NYERU', luo: 'MANYIEN',
+  },
+  instant: {
+    sw: 'Papo hapo', fr: 'Instantané', es: 'Instantáneo', ar: 'فوري', zh: '即时', de: 'Sofort', pt: 'Imediato', it: 'Immediato', ja: '即時', hi: 'तुरंत', so: 'Degdeg', ki: 'O rĩo', luo: 'Mapiyo',
+  },
   'instant confirmation': {
     sw: 'Uthibitisho wa Papo Hapo',
     fr: 'Confirmation immédiate',
@@ -1425,108 +1499,443 @@ async function fetchMyMemoryFreeTranslate(text: string, isoCode: string): Promis
 
 const batchSegmentCache = new Map<string, string>();
 const MAX_SEGMENT_CACHE_SIZE = 4000;
+const MAX_BATCH_TEXTS = 150;
+const MAX_TEXT_CHARS = 2000;
+const EXTERNAL_TIMEOUT_MS = 5500;
+let consecutiveTranslationFailures = 0;
+
+export interface TranslationCacheAdapter {
+  get: (cacheKey: string) => string | null;
+  set: (cacheKey: string, value: string, meta: { sourceHash: string; language: string }) => void;
+  onRepeatedFailure?: (info: { language: string; failures: number; requestId: string; error: string }) => void;
+}
+
+export interface BatchTranslationOptions {
+  texts: string[];
+  targetLanguage: string;
+  protectedTokens?: string[];
+  requestId?: string;
+  cache?: TranslationCacheAdapter;
+  forceExternalFail?: boolean;
+}
+
+export interface BatchTranslationResult {
+  language: string;
+  isoCode: string | null;
+  rtl: boolean;
+  engine: TranslationOutcome['engine'];
+  requestId: string;
+  cacheHits: number;
+  cacheMisses: number;
+  failed: boolean;
+  failedTexts: string[];
+  error?: string;
+  translations: Record<string, string>;
+}
+
+export function computeTranslationHash(sourceText: string, protectedTokens?: string[]): string {
+  const tokenSalt = protectedTokens && protectedTokens.length > 0
+    ? `::${protectedTokens.map(t => t.trim()).filter(Boolean).sort().join('|')}`
+    : '';
+  return crypto
+    .createHash('sha256')
+    .update(`${sourceText}${tokenSalt}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+export function sanitizeTranslatedText(raw: string): string {
+  return String(raw || '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/javascript\s*:/gi, '')
+    .replace(/\bon\w+\s*=\s*['"][^'"]*['"]/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+export function maskProtectedTokens(
+  text: string,
+  extraProtectedTokens: string[] = []
+): { masked: string; tokens: string[] } {
+  const tokens: string[] = [];
+  const cleanedExtras = Array.from(
+    new Set(
+      (extraProtectedTokens || [])
+        .map(t => String(t || '').trim())
+        .filter(t => t.length >= 2)
+    )
+  ).sort((a, b) => b.length - a.length);
+
+  const extraPattern = cleanedExtras.length > 0
+    ? cleanedExtras.map(t => escapeRegExp(t)).join('|')
+    : '';
+
+  const parts = [
+    ...(extraPattern ? [extraPattern] : []),
+    'https?:\\/\\/[^\\s)]+',
+    '\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b',
+    '\\b(?=[A-Z0-9]{8,14}\\b)(?=.*[A-Z])(?=.*\\d)[A-Z0-9]{8,14}\\b',
+    '\\b(?:KES|Ksh|KSH|USD|EUR|GBP|UGX|TZS|AED)\\b',
+    '\\b\\d[\\d,]*(?:\\.\\d+)?%?\\b',
+  ];
+
+  const masterRe = new RegExp(`(${parts.join('|')})`, 'g');
+  const masked = text.replace(masterRe, match => {
+    const idx = tokens.length;
+    tokens.push(match);
+    return `[[ABT${idx}]]`;
+  });
+
+  return { masked, tokens };
+}
+
+export function unmaskProtectedTokens(
+  translatedMasked: string,
+  tokens: string[]
+): { text: string; intact: boolean } {
+  let out = String(translatedMasked || '');
+  let intact = true;
+  for (let i = 0; i < tokens.length; i++) {
+    const placeholderRe = new RegExp(`\\[\\[\\s*ABT\\s*${i}\\s*\\]\\]`, 'gi');
+    if (placeholderRe.test(out)) {
+      out = out.replace(placeholderRe, tokens[i]);
+    } else if (!out.includes(tokens[i])) {
+      intact = false;
+    }
+  }
+  return { text: out, intact };
+}
+
+function areProtectedTokensPresent(original: string, translated: string, extraTokens: string[] = []): boolean {
+  const { tokens } = maskProtectedTokens(original, extraTokens);
+  return tokens.every(tok => translated.includes(tok));
+}
+
+async function translateBatchWithGemini(
+  maskedTexts: string[],
+  targetLanguage: string,
+  requestId: string
+): Promise<string[] | null> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || process.env.AIRBUS_TEST_NO_LISTEN === '1' || maskedTexts.length === 0) {
+    return null;
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+      const prompt = `Translate each string in the JSON array into ${targetLanguage}. Preserve placeholders like [[ABT0]], [[ABT1]] verbatim without modifying or spacing them out, and return the exact same number of strings in the same order.\n\nInput:\n${JSON.stringify(maskedTexts)}`;
+
+      const responsePromise = ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are a hospitality UI translator. Translate accurately into the target language, never emit HTML/scripts, and always preserve placeholders [[ABT...]] verbatim.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              translations: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+          },
+        },
+      });
+
+      const response: any = await Promise.race([
+        responsePromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Gemini translation timeout')), EXTERNAL_TIMEOUT_MS)),
+      ]);
+
+      const parsed = JSON.parse(String(response?.text || '{}').trim() || '{}');
+      if (Array.isArray(parsed.translations) && parsed.translations.length === maskedTexts.length) {
+        return parsed.translations.map((item: unknown) => sanitizeTranslatedText(String(item || '')));
+      }
+    } catch (err: any) {
+      logger.warn('gemini_translate_attempt_failed', {
+        requestId,
+        attempt: attempt + 1,
+        targetLanguage,
+        error: String(err?.message || err),
+      });
+    }
+  }
+  return null;
+}
 
 async function translateSegmentWithFallback(
   text: string,
   meta: LanguageMeta,
-  allowNetwork: boolean
+  allowNetwork: boolean,
+  protectedTokens: string[] = []
 ): Promise<{ text: string; usedOpenWeb: boolean }> {
   const clean = String(text || '').trim();
   if (!clean) return { text: '', usedOpenWeb: false };
 
-  const cacheKey = `${meta.canonical.toLowerCase()}::${clean}`;
+  const tokenSalt = protectedTokens.length > 0 ? `::${protectedTokens.join('|')}` : '';
+  const cacheKey = `${meta.canonical.toLowerCase()}::${clean}${tokenSalt}`;
   const memHit = batchSegmentCache.get(cacheKey);
-  if (memHit) {
+  if (memHit && areProtectedTokensPresent(clean, memHit, protectedTokens)) {
     return { text: memHit, usedOpenWeb: false };
   }
 
-  // 1. Exact built-in hospitality dictionary hits take priority (fast & 100% domain accurate)
+  // 1. Exact built-in hospitality dictionary hits take priority (when no custom tokens are embedded inside)
   if (meta.dictKey) {
     const exact = EXACT_PHRASES[clean.toLowerCase()]?.[meta.dictKey];
-    if (exact) return { text: exact, usedOpenWeb: false };
+    if (exact && areProtectedTokensPresent(clean, exact, protectedTokens)) {
+      return { text: sanitizeTranslatedText(exact), usedOpenWeb: false };
+    }
   }
+
+  const { masked, tokens } = maskProtectedTokens(clean, protectedTokens);
 
   // 2. If online and ISO code is known, try keyless free open translation endpoints
   if (allowNetwork && meta.isoCode) {
-    const gtx = await fetchGoogleFreeTranslate(clean, meta.isoCode);
+    const gtx = await fetchGoogleFreeTranslate(masked, meta.isoCode);
     if (gtx) {
-      if (batchSegmentCache.size < MAX_SEGMENT_CACHE_SIZE) {
-        batchSegmentCache.set(cacheKey, gtx);
+      const restored = unmaskProtectedTokens(sanitizeTranslatedText(gtx), tokens);
+      if (restored.intact && restored.text) {
+        if (batchSegmentCache.size < MAX_SEGMENT_CACHE_SIZE) {
+          batchSegmentCache.set(cacheKey, restored.text);
+        }
+        return { text: restored.text, usedOpenWeb: true };
       }
-      return { text: gtx, usedOpenWeb: true };
     }
 
-    const mm = await fetchMyMemoryFreeTranslate(clean, meta.isoCode);
+    const mm = await fetchMyMemoryFreeTranslate(masked, meta.isoCode);
     if (mm) {
-      if (batchSegmentCache.size < MAX_SEGMENT_CACHE_SIZE) {
-        batchSegmentCache.set(cacheKey, mm);
+      const restored = unmaskProtectedTokens(sanitizeTranslatedText(mm), tokens);
+      if (restored.intact && restored.text) {
+        if (batchSegmentCache.size < MAX_SEGMENT_CACHE_SIZE) {
+          batchSegmentCache.set(cacheKey, restored.text);
+        }
+        return { text: restored.text, usedOpenWeb: true };
       }
-      return { text: mm, usedOpenWeb: true };
     }
   }
 
-  // 3. Offline / regional dictionary fallback (never fails, zero API keys)
-  const localOut = translateLocallyText(clean, meta);
+  // 3. Offline / regional dictionary fallback (never alters protected tokens)
+  const localOut = translateLocallyText(masked, meta);
+  const restoredLocal = unmaskProtectedTokens(sanitizeTranslatedText(localOut), tokens);
+  const safeOut = restoredLocal.intact ? restoredLocal.text : clean;
   if (batchSegmentCache.size < MAX_SEGMENT_CACHE_SIZE) {
-    batchSegmentCache.set(cacheKey, localOut);
+    batchSegmentCache.set(cacheKey, safeOut);
   }
-  return { text: localOut, usedOpenWeb: false };
+  return { text: safeOut, usedOpenWeb: false };
+}
+
+export async function translateTextsBatch(opts: BatchTranslationOptions): Promise<BatchTranslationResult> {
+  const startedAt = Date.now();
+  const requestId = opts.requestId || `tr_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const meta = resolveLanguageMeta(opts.targetLanguage);
+  const protectedTokens = Array.isArray(opts.protectedTokens)
+    ? opts.protectedTokens.map(t => String(t || '').trim()).filter(Boolean)
+    : [];
+
+  const uniqueTexts = Array.from(
+    new Set(
+      (opts.texts || [])
+        .filter((t): t is string => typeof t === 'string')
+        .map(t => t.slice(0, MAX_TEXT_CHARS).trim())
+        .filter(Boolean)
+    )
+  ).slice(0, MAX_BATCH_TEXTS);
+
+  if (isEnglishLanguage(opts.targetLanguage)) {
+    const identity: Record<string, string> = {};
+    for (const t of uniqueTexts) identity[t] = t;
+    return {
+      language: 'English',
+      isoCode: 'en',
+      rtl: false,
+      engine: 'offline-dictionary',
+      requestId,
+      cacheHits: uniqueTexts.length,
+      cacheMisses: 0,
+      failed: false,
+      failedTexts: [],
+      translations: identity,
+    };
+  }
+
+  const translations: Record<string, string> = {};
+  const uncached: string[] = [];
+  let cacheHits = 0;
+
+  for (const src of uniqueTexts) {
+    const srcHash = computeTranslationHash(src, protectedTokens);
+    const cacheKey = `${srcHash}::${meta.canonical.toLowerCase()}`;
+    const hit = opts.cache?.get(cacheKey);
+    if (hit !== null && hit !== undefined && areProtectedTokensPresent(src, hit, protectedTokens)) {
+      translations[src] = hit;
+      cacheHits += 1;
+    } else {
+      uncached.push(src);
+    }
+  }
+
+  if (opts.forceExternalFail && uncached.length > 0) {
+    consecutiveTranslationFailures += 1;
+    const errMsg = 'Translation service unavailable right now. Showing original text.';
+    for (const src of uncached) {
+      translations[src] = src;
+    }
+    logger.warn('translation_batch_failed', {
+      requestId,
+      targetLanguage: meta.canonical,
+      cacheHits,
+      failedCount: uncached.length,
+      consecutiveFailures: consecutiveTranslationFailures,
+    });
+    if (consecutiveTranslationFailures >= 3) {
+      opts.cache?.onRepeatedFailure?.({
+        language: meta.canonical,
+        failures: consecutiveTranslationFailures,
+        requestId,
+        error: errMsg,
+      });
+    }
+    return {
+      language: meta.canonical,
+      isoCode: meta.isoCode,
+      rtl: Boolean(meta.rtl),
+      engine: 'offline-dictionary',
+      requestId,
+      cacheHits,
+      cacheMisses: uncached.length,
+      failed: true,
+      failedTexts: uncached,
+      error: errMsg,
+      translations,
+    };
+  }
+
+  const allowNetwork = process.env.AIRBUS_TEST_NO_LISTEN !== '1' && Boolean(meta.isoCode);
+  let usedGemini = false;
+  let usedOpenWeb = 0;
+
+  const remainingForFallback: string[] = [];
+
+  if (uncached.length > 0 && allowNetwork && process.env.GEMINI_API_KEY) {
+    const maskedEntries = uncached.map(src => ({ src, ...maskProtectedTokens(src, protectedTokens) }));
+    const geminiOut = await translateBatchWithGemini(
+      maskedEntries.map(e => e.masked),
+      meta.canonical,
+      requestId
+    );
+    if (geminiOut) {
+      usedGemini = true;
+      maskedEntries.forEach((entry, i) => {
+        const restored = unmaskProtectedTokens(geminiOut[i] || '', entry.tokens);
+        if (restored.intact && restored.text) {
+          translations[entry.src] = restored.text;
+          const srcHash = computeTranslationHash(entry.src, protectedTokens);
+          const cacheKey = `${srcHash}::${meta.canonical.toLowerCase()}`;
+          opts.cache?.set(cacheKey, restored.text, { sourceHash: srcHash, language: meta.canonical });
+        } else {
+          remainingForFallback.push(entry.src);
+        }
+      });
+    } else {
+      remainingForFallback.push(...uncached);
+    }
+  } else {
+    remainingForFallback.push(...uncached);
+  }
+
+  if (remainingForFallback.length > 0) {
+    const fallbackResults = await Promise.all(
+      remainingForFallback.map(async src => {
+        const out = await translateSegmentWithFallback(src, meta, allowNetwork, protectedTokens);
+        return [src, out] as const;
+      })
+    );
+    for (const [src, out] of fallbackResults) {
+      const safe = out.text || src;
+      translations[src] = safe;
+      if (out.usedOpenWeb) usedOpenWeb += 1;
+      const srcHash = computeTranslationHash(src, protectedTokens);
+      const cacheKey = `${srcHash}::${meta.canonical.toLowerCase()}`;
+      opts.cache?.set(cacheKey, safe, { sourceHash: srcHash, language: meta.canonical });
+    }
+  }
+
+  consecutiveTranslationFailures = 0;
+  const engine: TranslationOutcome['engine'] =
+    uncached.length === 0
+      ? 'db-cache'
+      : usedGemini
+      ? 'gemini-server'
+      : usedOpenWeb === 0
+      ? 'offline-dictionary'
+      : usedOpenWeb === remainingForFallback.length
+      ? 'free-open-translator'
+      : 'hybrid-free';
+
+  logger.info('translation_batch_completed', {
+    requestId,
+    targetLanguage: meta.canonical,
+    rtl: Boolean(meta.rtl),
+    total: uniqueTexts.length,
+    cacheHits,
+    cacheMisses: uncached.length,
+    engine,
+    durationMs: Date.now() - startedAt,
+  });
+
+  return {
+    language: meta.canonical,
+    isoCode: meta.isoCode,
+    rtl: Boolean(meta.rtl),
+    engine,
+    requestId,
+    cacheHits,
+    cacheMisses: uncached.length,
+    failed: false,
+    failedTexts: [],
+    translations,
+  };
 }
 
 export async function translateTextsBatchFree(
   texts: string[],
-  rawTargetLanguage: string
+  rawTargetLanguage: string,
+  protectedTokens: string[] = []
 ): Promise<{
   language: string;
+  rtl: boolean;
   engine: TranslationOutcome['engine'];
   translations: Record<string, string>;
 }> {
-  const meta = resolveLanguageMeta(rawTargetLanguage);
-  if (isEnglishLanguage(rawTargetLanguage)) {
-    const identity: Record<string, string> = {};
-    for (const t of texts) identity[t] = t;
-    return { language: 'English', engine: 'offline-dictionary', translations: identity };
-  }
-
-  const allowNetwork =
-    process.env.AIRBUS_TEST_NO_LISTEN !== '1' &&
-    Boolean(meta.isoCode);
-
-  const uniqueTexts = Array.from(
-    new Set(texts.map(t => String(t || '').trim()).filter(Boolean))
-  ).slice(0, 150);
-
-  const results = await Promise.all(
-    uniqueTexts.map(async src => {
-      const out = await translateSegmentWithFallback(src, meta, allowNetwork);
-      return [src, out] as const;
-    })
-  );
-
-  const translations: Record<string, string> = {};
-  let openWebCount = 0;
-  for (const [src, out] of results) {
-    translations[src] = out.text || src;
-    if (out.usedOpenWeb) openWebCount++;
-  }
-
-  const engine: TranslationOutcome['engine'] =
-    openWebCount === 0
-      ? 'offline-dictionary'
-      : openWebCount === results.length
-      ? 'free-open-translator'
-      : 'hybrid-free';
-
+  const out = await translateTextsBatch({
+    texts,
+    targetLanguage: rawTargetLanguage,
+    protectedTokens,
+  });
   return {
-    language: meta.canonical,
-    engine,
-    translations,
+    language: out.language,
+    rtl: out.rtl,
+    engine: out.engine,
+    translations: out.translations,
   };
 }
 
 export async function translateStayFieldsFree(
   sourceFields: StayTranslationPayload,
-  rawTargetLanguage: string
+  rawTargetLanguage: string,
+  protectedTokens: string[] = []
 ): Promise<TranslationOutcome> {
   const meta = resolveLanguageMeta(rawTargetLanguage);
   const allowNetwork =
@@ -1535,7 +1944,7 @@ export async function translateStayFieldsFree(
 
   const priceText = meta.dictKey
     ? translatePriceLocally(sourceFields.priceText, meta)
-    : (await translateSegmentWithFallback(sourceFields.priceText, meta, allowNetwork)).text;
+    : (await translateSegmentWithFallback(sourceFields.priceText, meta, allowNetwork, protectedTokens)).text;
 
   const [
     titleRes,
@@ -1550,17 +1959,17 @@ export async function translateStayFieldsFree(
     featuresArr,
     highlightsArr,
   ] = await Promise.all([
-    translateSegmentWithFallback(sourceFields.title, meta, allowNetwork),
-    translateSegmentWithFallback(sourceFields.location, meta, allowNetwork),
-    translateSegmentWithFallback(sourceFields.type, meta, allowNetwork),
-    translateSegmentWithFallback(sourceFields.description, meta, allowNetwork),
-    translateSegmentWithFallback(sourceFields.hostMessage, meta, allowNetwork),
-    translateSegmentWithFallback(sourceFields.bookingHoursText, meta, allowNetwork),
-    translateSegmentWithFallback(sourceFields.directSettlementText, meta, allowNetwork),
-    translateSegmentWithFallback(sourceFields.instantBookLabel, meta, allowNetwork),
-    Promise.all(sourceFields.welcomeGifts.map(g => translateSegmentWithFallback(g, meta, allowNetwork))),
-    Promise.all(sourceFields.features.map(f => translateSegmentWithFallback(f, meta, allowNetwork))),
-    Promise.all(sourceFields.highlights.map(h => translateSegmentWithFallback(h, meta, allowNetwork))),
+    translateSegmentWithFallback(sourceFields.title, meta, allowNetwork, protectedTokens),
+    translateSegmentWithFallback(sourceFields.location, meta, allowNetwork, protectedTokens),
+    translateSegmentWithFallback(sourceFields.type, meta, allowNetwork, protectedTokens),
+    translateSegmentWithFallback(sourceFields.description, meta, allowNetwork, protectedTokens),
+    translateSegmentWithFallback(sourceFields.hostMessage, meta, allowNetwork, protectedTokens),
+    translateSegmentWithFallback(sourceFields.bookingHoursText, meta, allowNetwork, protectedTokens),
+    translateSegmentWithFallback(sourceFields.directSettlementText, meta, allowNetwork, protectedTokens),
+    translateSegmentWithFallback(sourceFields.instantBookLabel, meta, allowNetwork, protectedTokens),
+    Promise.all(sourceFields.welcomeGifts.map(g => translateSegmentWithFallback(g, meta, allowNetwork, protectedTokens))),
+    Promise.all(sourceFields.features.map(f => translateSegmentWithFallback(f, meta, allowNetwork, protectedTokens))),
+    Promise.all(sourceFields.highlights.map(h => translateSegmentWithFallback(h, meta, allowNetwork, protectedTokens))),
   ]);
 
   const allSegments = [
@@ -1587,6 +1996,7 @@ export async function translateStayFieldsFree(
 
   return {
     language: meta.canonical,
+    rtl: Boolean(meta.rtl),
     engine,
     translated: {
       title: titleRes.text || sourceFields.title,
@@ -1604,3 +2014,4 @@ export async function translateStayFieldsFree(
     },
   };
 }
+
