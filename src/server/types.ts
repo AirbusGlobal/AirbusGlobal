@@ -139,4 +139,6 @@ export interface DatabaseSchema {
   advertRefunds?: import('../types').AdvertRefundRecord[];
   engagementBaselines?: Record<string, number>;
   subscriptionNotificationKeys?: string[];
+  quotes?: import('../types').StoredQuoteRecord[];
+  negotiations?: import('../types').NegotiationRecord[];
 }

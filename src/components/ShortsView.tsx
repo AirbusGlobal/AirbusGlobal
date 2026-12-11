@@ -51,6 +51,7 @@ import { SHORTS_Z_INDEX, SHORTS_ZONES, SHORTS_TOUCH_TARGET } from '../config/sho
 import { SharedVideoPlayer } from './shared/SharedVideoPlayer';
 import { formatCount } from '../utils/formatCount';
 import { useCardTranslation } from '../context/TranslationContext';
+import { getListingDisplayPricing } from '../shared/pricingEngine';
 
 interface ShortsViewProps {
   stays: Stay[];
@@ -460,10 +461,17 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       if (detail.targetType === 'short' && currentItem.kind === 'post' && detail.targetId === currentItem.id) {
         if (typeof detail.viewsCount === 'number') setViewsCount(detail.viewsCount);
         if (typeof detail.likesCount === 'number') setLikesCount(detail.likesCount);
-      } else if (detail.targetType === 'listing' && currentStay && detail.targetId === currentStay.id) {
+      } else if ((detail.targetType === 'listing' || detail.targetType === 'stay') && currentStay && detail.targetId === currentStay.id) {
         if (typeof detail.viewsCount === 'number' && currentItem.kind === 'stay') setViewsCount(detail.viewsCount);
         if (typeof detail.likesCount === 'number' && currentItem.kind === 'stay') setLikesCount(detail.likesCount);
-      } else if (detail.targetType === 'owner_follow' && String(detail.targetId || '').toLowerCase() === ownerKey) {
+        onUpdateStay?.(currentStay.id, {
+          ...(typeof detail.viewsCount === 'number' ? { views: detail.viewsCount } : {}),
+          ...(typeof detail.likesCount === 'number' ? { likesCount: detail.likesCount } : {}),
+        });
+      } else if (
+        (detail.targetType === 'owner_follow' || detail.targetType === 'host') &&
+        String(detail.targetId || detail.ownerEmail || '').toLowerCase() === ownerKey
+      ) {
         if (currentStay && typeof detail.followerCount === 'number') {
           onUpdateStay?.(currentStay.id, { hostFollowerCount: detail.followerCount });
         }
@@ -666,8 +674,11 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const handleToggleLike = async () => {
     if (!currentItem) return;
     if (!user) {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('airbus:require-auth', { detail: { returnStayId: currentStay?.id } }));
+      }
       onOpenAuth?.();
-      showToast?.('Sign in to like this Short.');
+      showToast?.('Sign in to like this listing.');
       return;
     }
 
@@ -686,13 +697,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         const res = await api.toggleLikeStay(currentStay.id);
         setLiked(res.liked);
         setLikesCount(res.likesCount);
-        onUpdateStay?.(currentStay.id, { likesCount: res.likesCount });
+        onUpdateStay?.(currentStay.id, { isLikedByViewer: res.liked, likesCount: res.likesCount });
       }
     } catch (err: any) {
       setLiked(prevLiked);
       setLikesCount(prevLikesCount);
       if (err?.status === 401) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('airbus:require-auth', { detail: { returnStayId: currentStay?.id } }));
+        }
         onOpenAuth?.();
+      } else if (err?.status === 403 || err?.message) {
+        showToast?.(err.message || 'Unable to update like.');
       }
     }
   };
@@ -1289,7 +1305,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   {currentStay.rating}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span className="font-bold text-white shrink-0">{formatMoney(currentStay.price)}</span>
+                <span className="font-bold text-white shrink-0">
+                  {formatMoney(getListingDisplayPricing(currentStay).finalPricePerNight)} / night
+                </span>
               </div>
             </div>
           )}

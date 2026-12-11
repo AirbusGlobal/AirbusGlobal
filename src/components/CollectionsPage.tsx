@@ -97,6 +97,7 @@ interface CollectionsPageProps {
   onChatHost: (stayId: string) => void;
   onNegotiate: (stayId: string) => void;
   onAdvertiseStay?: (stay: Stay) => void;
+  onUpdateStay?: (stayId: string, updates: Partial<Stay>) => void;
   onBackToFeed: () => void;
   onNavigateCollection: (slug: CollectionSlug) => void;
   onNavigateTripDating?: () => void;
@@ -129,6 +130,7 @@ export const CollectionsPage: React.FC<CollectionsPageProps> = ({
   onChatHost,
   onNegotiate,
   onAdvertiseStay,
+  onUpdateStay,
   onBackToFeed,
   onNavigateCollection,
   onNavigateTripDating,
@@ -248,8 +250,29 @@ export const CollectionsPage: React.FC<CollectionsPageProps> = ({
         loadCollection();
       }
     };
+    const onEngagement = (e: Event) => {
+      const payload = (e as CustomEvent).detail;
+      if (!payload) return;
+      if ((payload.targetType === 'listing' || payload.targetType === 'stay') && payload.targetId) {
+        setStays(prev =>
+          prev.map(s =>
+            s.id === payload.targetId
+              ? {
+                  ...s,
+                  views: typeof payload.viewsCount === 'number' ? payload.viewsCount : s.views,
+                  likesCount: typeof payload.likesCount === 'number' ? payload.likesCount : s.likesCount,
+                }
+              : s
+          )
+        );
+      }
+    };
     window.addEventListener('airbus:realtime-feed', onRealtime);
-    return () => window.removeEventListener('airbus:realtime-feed', onRealtime);
+    window.addEventListener('airbus:engagement-update', onEngagement);
+    return () => {
+      window.removeEventListener('airbus:realtime-feed', onRealtime);
+      window.removeEventListener('airbus:engagement-update', onEngagement);
+    };
   }, [slug, user?.isVVVIP, user?.email]);
 
   // Collection Header Copy
@@ -1474,6 +1497,10 @@ export const CollectionsPage: React.FC<CollectionsPageProps> = ({
                           onChatHost={onChatHost}
                           onNegotiate={onNegotiate}
                           onAdvertiseStay={onAdvertiseStay}
+                          onUpdateStay={(id, updates) => {
+                            setStays(prev => prev.map(st => (st.id === id ? { ...st, ...updates } : st)));
+                            onUpdateStay?.(id, updates);
+                          }}
                           onHover={() => {}}
                           currency={currency}
                           workView={slug === 'work'}

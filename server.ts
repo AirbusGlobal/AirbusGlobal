@@ -16,6 +16,7 @@ import { MPESA_CONFIG, PaymentStatus, normalizePaymentStatus } from './src/share
 import { isEnglishLanguage, resolveLanguageMeta, translateStayFieldsFree, translateTextsBatch, translateTextsBatchFree } from './src/server/services/translationService';
 import { decorateStayVisibilityForViewer } from './src/server/services/listingsFeedService';
 import { ADMIN_SHARE_PERCENT, OWNER_SHARE_PERCENT } from './src/server/services/advertSplitService';
+import { calculateQuote, diffCalendarDays, getListingDisplayPricing } from './src/shared/pricingEngine';
 
 dotenv.config();
 
@@ -1674,8 +1675,9 @@ app.post('/api/stays/:id/translate', async (req, res) => {
       'Check-in after 14:00, checkout before 10:00. No unauthorized parties. Respect neighborhood quiet hours.';
     const defaultSettlement =
       'Free cancellation before check-in. Guests pay hosts directly after property tour and key handover.';
-    const defaultPriceText = `KES ${Number(stay.price || 0).toLocaleString()} for ${stay.nights || 1} ${
-      (stay.nights || 1) === 1 ? 'night' : 'nights'
+    const displayPricing = getListingDisplayPricing(stay);
+    const defaultPriceText = `${stay.currency || 'KES'} ${displayPricing.finalPricePerNight.toLocaleString()} ${
+      stay.nights && stay.nights > 1 ? `for ${stay.nights} nights` : '/ night'
     }`;
 
     const sourceFields = {
@@ -1714,25 +1716,42 @@ app.post('/api/stays/:id/translate', async (req, res) => {
         ? [targetLanguage, langMeta.canonical]
         : [targetLanguage];
 
-    const fieldKeys = Object.keys(sourceFields) as Array<keyof typeof sourceFields>;
-    for (const cacheLang of cacheLangCandidates) {
-      const cachedResult: Record<string, string | string[]> = {};
-      let allCached = true;
-      for (const field of fieldKeys) {
-        const hit = db.getStayTranslationField(stay.id, cacheLang, field, sourceHash);
-        if (hit === null) {
-          allCached = false;
-          break;
-        }
-        cachedResult[field] = hit;
+    const hashCandidates = [sourceHash];
+    if (!req.body?.priceText) {
+      const legacyDefaultPriceText = `KES ${Number(stay.price || 0).toLocaleString()} for ${stay.nights || 1} ${
+        (stay.nights || 1) === 1 ? 'night' : 'nights'
+      }`;
+      if (legacyDefaultPriceText !== defaultPriceText) {
+        const legacyHash = crypto
+          .createHash('sha256')
+          .update(JSON.stringify({ ...sourceFields, priceText: legacyDefaultPriceText }))
+          .digest('hex')
+          .slice(0, 16);
+        hashCandidates.push(legacyHash);
       }
-      if (allCached) {
-        return res.json({
-          language: cacheLang,
-          translated: cachedResult,
-          cached: true,
-          isOriginal: false,
-        });
+    }
+
+    const fieldKeys = Object.keys(sourceFields) as Array<keyof typeof sourceFields>;
+    for (const candidateHash of hashCandidates) {
+      for (const cacheLang of cacheLangCandidates) {
+        const cachedResult: Record<string, string | string[]> = {};
+        let allCached = true;
+        for (const field of fieldKeys) {
+          const hit = db.getStayTranslationField(stay.id, cacheLang, field, candidateHash);
+          if (hit === null) {
+            allCached = false;
+            break;
+          }
+          cachedResult[field] = hit;
+        }
+        if (allCached) {
+          return res.json({
+            language: cacheLang,
+            translated: cachedResult,
+            cached: true,
+            isOriginal: false,
+          });
+        }
       }
     }
 
@@ -2452,6 +2471,39 @@ app.get('/api/bookings', (req, res) => {
   return res.json({ bookings });
 });
 
+const handleQuoteRequest = (req: express.Request, res: express.Response) => {
+  try {
+    const user = getAuthUser(req, { touch: false });
+    const { stayId, checkIn, checkOut, paymentType, instalmentCount } = req.body || {};
+    if (!stayId) {
+      return res.status(400).json({ error: 'stayId is required.' });
+    }
+    const stay = db.getStayById(stayId, user, true);
+    if (!stay) return res.status(404).json({ error: 'Stay not found' });
+    const isOwnerOrAdmin = Boolean(
+      user && (user.role === 'admin' || (stay.ownerEmail && stay.ownerEmail.toLowerCase() === user.email.toLowerCase()))
+    );
+    if (!isOwnerOrAdmin && !db.isStayApprovedPublic(stay)) {
+      return res.status(404).json({ error: 'This listing is currently unavailable.' });
+    }
+
+    const { quote } = db.createQuoteRecord({
+      stayId: stay.id,
+      checkIn,
+      checkOut,
+      guestEmail: user?.email,
+      paymentType: paymentType === 'instalments' ? 'instalments' : 'full',
+      instalmentCount: instalmentCount ? Number(instalmentCount) : undefined,
+    });
+    return res.json({ quote });
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Could not calculate quote.' });
+  }
+};
+
+app.post('/api/quotes', handleQuoteRequest);
+app.post('/api/quotes/calculate', handleQuoteRequest);
+
 app.post('/api/bookings', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Please sign in to book.' });
@@ -2464,11 +2516,12 @@ app.post('/api/bookings', (req, res) => {
     note,
     paymentType,
     instalmentCount,
-    instalmentSurcharge,
     instalments,
     depositAcknowledged,
     depositAmount,
-  } = req.body;
+    quoteId,
+    expectedTotal,
+  } = req.body || {};
   const stay = db.getStayById(stayId, user, true);
   if (!stay) return res.status(404).json({ error: 'Stay not found' });
   if (!db.isStayApprovedPublic(stay)) {
@@ -2486,6 +2539,29 @@ app.post('/api/bookings', (req, res) => {
     return res.status(400).json({ error: 'Please select valid check-in and check-out dates.' });
   }
 
+  const nights = diffCalendarDays(String(checkIn), String(checkOut));
+  if (nights < 1) {
+    return res.status(400).json({ error: 'Check-out date must be after check-in date.' });
+  }
+  if (nights < (stay.minNights || 1)) {
+    return res.status(400).json({ error: `Minimum stay is ${stay.minNights || 1} nights.` });
+  }
+
+  if (Array.isArray(stay.blockedDates) && stay.blockedDates.length > 0) {
+    const hasBlocked = stay.blockedDates.some((entry: any) => {
+      if (typeof entry === 'string') {
+        return entry >= String(checkIn) && entry < String(checkOut);
+      }
+      if (entry && typeof entry === 'object' && entry.from && entry.to) {
+        return String(checkIn) < String(entry.to) && String(checkOut) > String(entry.from);
+      }
+      return false;
+    });
+    if (hasBlocked) {
+      return res.status(409).json({ error: 'Selected dates include dates blocked by the host.' });
+    }
+  }
+
   const clash = db.getBookings().some(b =>
     b.stayId === stayId &&
     (b.status === 'confirmed' || b.status === 'requested') &&
@@ -2495,46 +2571,93 @@ app.post('/api/bookings', (req, res) => {
     return res.status(409).json({ error: 'These dates are already booked. Please choose different dates.' });
   }
 
-  const nights = Math.max(1, Math.round((new Date(checkOut).getTime() - new Date(checkIn).getTime()) / 864e5));
-  if (nights < (stay.minNights || 1)) {
-    return res.status(400).json({ error: `Minimum stay is ${stay.minNights || 1} nights.` });
+  const normalizedPaymentType = paymentType === 'instalments' ? 'instalments' : 'full';
+  const quote = db.computeAuthoritativeQuote({
+    stayId: stay.id,
+    checkIn: String(checkIn),
+    checkOut: String(checkOut),
+    guestEmail: user.email,
+    paymentType: normalizedPaymentType,
+    instalmentCount: instalmentCount ? Number(instalmentCount) : undefined,
+  });
+
+  if (quoteId) {
+    const storedQuote = db.getQuoteById(String(quoteId));
+    if (storedQuote) {
+      if (storedQuote.expiresAt < Date.now()) {
+        return res.status(409).json({
+          error: 'Your price quote expired. Please review the updated quote before confirming.',
+          code: 'QUOTE_EXPIRED',
+          updatedQuote: quote,
+          previousTotal: storedQuote.total,
+        });
+      }
+      if (
+        storedQuote.total !== quote.total ||
+        storedQuote.finalPricePerNight !== quote.finalPricePerNight ||
+        storedQuote.nights !== quote.nights
+      ) {
+        return res.status(409).json({
+          error: 'The listing price changed while you were reviewing checkout. Please confirm the updated price.',
+          code: 'PRICE_CHANGED',
+          updatedQuote: quote,
+          previousTotal: storedQuote.total,
+        });
+      }
+    }
+  } else if (expectedTotal !== undefined && Number(expectedTotal) > 0 && Number(expectedTotal) !== quote.total) {
+    return res.status(409).json({
+      error: 'The listing price changed while you were reviewing checkout. Please confirm the updated price.',
+      code: 'PRICE_CHANGED',
+      updatedQuote: quote,
+      previousTotal: Number(expectedTotal),
+    });
   }
 
-  const subtotal = stay.price * nights;
-  const cleaningFee = Math.round(stay.price * 0.15);
-  const serviceFee = 0; // AirBus has no escrow, so we don't collect a host booking fee.
-  const baseTotal = subtotal + cleaningFee;
-  const surcharge = paymentType === 'instalments' ? Math.round(baseTotal * 0.10) : 0;
-  const total = baseTotal + surcharge;
-
   const newBooking: Booking = {
-    id: 'b_' + Date.now(),
+    id: `b_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
     reference: 'AB' + Math.random().toString(36).slice(2, 8).toUpperCase(),
     stayId: stay.id,
     guestEmail: user.email,
     guestName: user.name,
-    checkIn,
-    checkOut,
+    checkIn: String(checkIn),
+    checkOut: String(checkOut),
+    nights: quote.nights,
+    nightlyRate: quote.finalPricePerNight,
     guests: Number(guests) || 2,
-    subtotal,
-    cleaningFee,
-    serviceFee,
-    total,
-    currency: stay.currency || 'KES',
+    subtotal: quote.subtotal,
+    cleaningFee: quote.cleaningFee,
+    serviceFee: 0, // AirBus has no escrow, so we don't collect a host booking fee.
+    total: quote.total,
+    currency: quote.currency,
     status: stay.instantBook ? 'confirmed' : 'requested',
     note: note || '',
-    paymentType: paymentType || 'full',
-    instalmentCount: paymentType === 'instalments' ? instalmentCount : undefined,
-    instalmentSurcharge: surcharge,
-    instalments: paymentType === 'instalments' ? instalments : undefined,
+    paymentType: normalizedPaymentType,
+    instalmentCount: normalizedPaymentType === 'instalments' ? instalmentCount : undefined,
+    instalmentSurcharge: quote.instalmentSurcharge || 0,
+    instalments: normalizedPaymentType === 'instalments' ? instalments : undefined,
     depositAcknowledged: Boolean(depositAcknowledged),
     depositAmount: depositAmount ? Number(depositAmount) : undefined,
     selectedGifts: Array.isArray(req.body.selectedGifts) ? req.body.selectedGifts : undefined,
+    quoteId: quote.quoteId,
+    negotiationId: quote.negotiationId,
+    priceSnapshot: {
+      basePricePerNight: quote.basePricePerNight,
+      finalPricePerNight: quote.finalPricePerNight,
+      nights: quote.nights,
+      appliedDiscounts: quote.appliedDiscounts,
+      cleaningFee: quote.cleaningFee,
+      subtotal: quote.subtotal,
+      instalmentSurcharge: quote.instalmentSurcharge || 0,
+      total: quote.total,
+      quoteSource: quote.quoteSource,
+      capturedAt: Date.now(),
+    },
     createdAt: Date.now(),
   };
 
   db.createBooking(newBooking);
-  return res.status(201).json({ booking: newBooking });
+  return res.status(201).json({ booking: newBooking, quote });
 });
 
 // Check upcoming 24-hour check-in reminders for the logged-in user
@@ -2557,7 +2680,7 @@ app.patch('/api/bookings/:id/status', (req, res) => {
   return res.json({ booking: updated });
 });
 
-// Chat & Negotiations
+// Chat & Negotiations (Participant-Scoped + Live SSE + Idempotent)
 app.get('/api/threads', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Not authenticated' });
@@ -2565,113 +2688,128 @@ app.get('/api/threads', (req, res) => {
   return res.json({ threads });
 });
 
+app.get('/api/threads/missed', (req, res) => {
+  const user = getAuthUser(req, { touch: false });
+  if (!user) return res.status(401).json({ error: 'Not authenticated' });
+  const since = Number(req.query.since) || 0;
+  const events = db.getMissedChatEvents(since, user);
+  return res.json({ events });
+});
+
 app.get('/api/threads/:id', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Not authenticated' });
-  const thread = db.getThread(req.params.id);
-  if (!thread) {
-    const stay = db.getStayById(req.params.id);
-    if (!stay) return res.status(404).json({ error: 'Stay not found' });
-    const emptyThread: ChatThread = {
-      id: stay.id,
-      stayId: stay.id,
-      guestEmail: user.email,
-      hostEmail: stay.ownerEmail || 'owner@airbus.ke',
-      messages: [],
-      unreadGuest: false,
-      unreadHost: false,
-      updatedAt: Date.now(),
-    };
-    return res.json({ thread: emptyThread });
+  try {
+    const guestEmail = typeof req.query.guestEmail === 'string' ? req.query.guestEmail : undefined;
+    const { thread, stay } = db.getScopedThread(req.params.id, user, { create: false, guestEmail });
+    if (!thread && stay) {
+      const targetGuest = guestEmail || user.email;
+      const emptyThread: ChatThread = {
+        id: db.buildScopedThreadId(stay.id, targetGuest),
+        stayId: stay.id,
+        guestEmail: targetGuest.toLowerCase().trim(),
+        hostEmail: (stay.ownerEmail || 'owner@airbus.ke').toLowerCase().trim(),
+        messages: [],
+        unreadGuest: false,
+        unreadHost: false,
+        updatedAt: Date.now(),
+      };
+      return res.json({ thread: emptyThread });
+    }
+    return res.json({ thread });
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Could not load conversation.' });
   }
-  return res.json({ thread });
+});
+
+app.post('/api/threads/:id/read', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Not authenticated' });
+  try {
+    const thread = db.markThreadRead(req.params.id, user);
+    return res.json({ thread });
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Could not mark thread read.' });
+  }
 });
 
 app.post('/api/threads/:id/message', (req, res) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Not authenticated' });
-  const { type, text, amount } = req.body;
-  const stay = db.getStayById(req.params.id);
-  if (!stay) return res.status(404).json({ error: 'Stay not found' });
-
-  let thread = db.getThread(req.params.id);
-  if (!thread) {
-    thread = {
-      id: stay.id,
-      stayId: stay.id,
-      guestEmail: user.email,
-      hostEmail: stay.ownerEmail || 'owner@airbus.ke',
-      messages: [],
-      unreadGuest: false,
-      unreadHost: false,
-      updatedAt: Date.now(),
-    };
+  const rl = apiRateLimiter.check(`chat:${user.email.toLowerCase()}`, 45, 60_000);
+  if (!rl.allowed) {
+    return res.status(429).json({ error: `Slow down — retry in ${rl.retryAfterSec}s.` });
   }
-
-  const isHost = user.email.toLowerCase() === thread.hostEmail.toLowerCase();
-  const fromRole = isHost ? 'host' : 'guest';
-
-  const newMsg: ChatMessage = {
-    id: 'm_' + Date.now(),
-    from: fromRole,
-    type: type || 'text',
-    text: text || '',
-    amount: amount ? Number(amount) : undefined,
-    status: type === 'offer' || type === 'counter' ? 'pending' : undefined,
-    createdAt: Date.now(),
-  };
-
-  if (type === 'counter' || type === 'offer') {
-    thread.messages.forEach(m => {
-      if ((m.type === 'offer' || m.type === 'counter') && m.status === 'pending') {
-        m.status = 'countered';
-      }
+  try {
+    const { type, text, amount, checkIn, checkOut, guestEmail, idempotencyKey } = req.body || {};
+    const requestId = (req as any).requestId || `req_${Date.now()}`;
+    const result = db.postThreadMessage({
+      threadIdOrStayId: req.params.id,
+      actor: user,
+      type,
+      text,
+      amount,
+      checkIn,
+      checkOut,
+      guestEmail,
+      idempotencyKey,
+      requestId,
     });
+    logger.info('chat_message_saved', {
+      requestId,
+      threadId: result.thread.id,
+      messageId: result.message.id,
+      type: result.message.type,
+      actor: user.email,
+      deduplicated: Boolean(result.deduplicated),
+    });
+    return res.status(result.deduplicated ? 200 : 201).json(result);
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Failed to send message.' });
   }
-
-  thread.messages.push(newMsg);
-  thread.updatedAt = Date.now();
-  if (isHost) {
-    thread.unreadGuest = true;
-  } else {
-    thread.unreadHost = true;
-  }
-
-  db.saveThread(thread);
-  return res.status(201).json({ thread, message: newMsg });
 });
 
-app.post('/api/threads/:id/reply', (req, res) => {
+const handleNegotiationAction = (req: express.Request, res: express.Response) => {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Not authenticated' });
-  const { action } = req.body;
-  const thread = db.getThread(req.params.id);
-  if (!thread) return res.status(404).json({ error: 'Thread not found' });
-
-  const isHost = user.email.toLowerCase() === thread.hostEmail.toLowerCase();
-  const fromRole = isHost ? 'host' : 'guest';
-
-  const lastOffer = [...thread.messages].reverse().find(m => (m.type === 'offer' || m.type === 'counter') && m.status === 'pending');
-  if (lastOffer) {
-    lastOffer.status = action === 'accept' ? 'accepted' : 'declined';
+  const rl = apiRateLimiter.check(`neg:${user.email.toLowerCase()}`, 30, 60_000);
+  if (!rl.allowed) {
+    return res.status(429).json({ error: `Slow down — retry in ${rl.retryAfterSec}s.` });
   }
+  try {
+    const { action, counterAmount, amount, note, checkIn, checkOut, negotiationId, idempotencyKey } = req.body || {};
+    if (!['accept', 'decline', 'withdraw', 'counter'].includes(action)) {
+      return res.status(400).json({ error: 'Invalid negotiation action. Must be accept, decline, withdraw, or counter.' });
+    }
+    const requestId = (req as any).requestId || `req_${Date.now()}`;
+    const result = db.actOnNegotiation({
+      threadIdOrStayId: req.params.id,
+      negotiationId,
+      actor: user,
+      action,
+      counterAmount: counterAmount ?? amount,
+      note,
+      checkIn,
+      checkOut,
+      idempotencyKey,
+      requestId,
+    });
+    logger.info('negotiation_action', {
+      requestId,
+      threadId: result.thread.id,
+      negotiationId: result.negotiation.id,
+      action,
+      state: result.negotiation.state,
+      actor: user.email,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err.status || 400).json({ error: err.message || 'Negotiation action failed.' });
+  }
+};
 
-  const newMsg: ChatMessage = {
-    id: 'm_' + Date.now(),
-    from: fromRole,
-    type: action === 'accept' ? 'accept' : 'decline',
-    text: action === 'accept' ? 'Offer accepted!' : 'Offer declined.',
-    amount: lastOffer?.amount,
-    status: action === 'accept' ? 'accepted' : 'declined',
-    createdAt: Date.now(),
-  };
-
-  thread.messages.push(newMsg);
-  thread.updatedAt = Date.now();
-  db.saveThread(thread);
-
-  return res.json({ thread, message: newMsg });
-});
+app.post('/api/threads/:id/reply', handleNegotiationAction);
+app.post('/api/negotiations/:id/action', handleNegotiationAction);
 
 // Reviews
 app.get('/api/reviews/:stayId', (req, res) => {
@@ -3625,6 +3763,41 @@ app.post('/api/admin/engagement/reconcile', adminRateLimitMiddleware, requireAdm
   return res.json(report);
 });
 
+app.get('/api/admin/audit/bookings-nights', adminRateLimitMiddleware, requireAdmin, (req, res) => {
+  const user = requireAdminUser(req, res);
+  if (!user) return;
+  const bookings = db.getBookings();
+  const staysById = new Map(db.getRaw().stays.map(s => [s.id, s]));
+  const mismatches: any[] = [];
+  for (const b of bookings) {
+    const computedNights = diffCalendarDays(b.checkIn, b.checkOut);
+    const stay = staysById.get(b.stayId);
+    const displayRate = stay ? getListingDisplayPricing(stay).finalPricePerNight : b.nightlyRate || 0;
+    const expectedSubtotal = displayRate > 0 ? displayRate * computedNights : b.subtotal;
+    const storedNights = b.nights || (displayRate > 0 && b.subtotal > 0 ? Math.round(b.subtotal / displayRate) : computedNights);
+    if (computedNights < 1 || storedNights !== computedNights || b.nights !== computedNights) {
+      mismatches.push({
+        bookingId: b.id,
+        reference: b.reference,
+        stayId: b.stayId,
+        checkIn: b.checkIn,
+        checkOut: b.checkOut,
+        computedNights,
+        storedNights,
+        subtotal: b.subtotal,
+        expectedSubtotalAtCurrentDisplayRate: expectedSubtotal,
+        total: b.total,
+        auditFlag: b.auditFlag || (storedNights !== computedNights ? 'nights_mismatch' : 'missing_nights_field'),
+      });
+    }
+  }
+  return res.json({
+    totalBookings: bookings.length,
+    mismatchCount: mismatches.length,
+    mismatches,
+  });
+});
+
 app.post('/api/admin/ads/:id/refund', adminRateLimitMiddleware, requireAdmin, async (req, res) => {
   const user = requireAdminUser(req, res);
   if (!user) return;
@@ -4328,6 +4501,14 @@ app.get('/api/wallet/stream', (req, res) => {
     res.write(`event: engagement_update\ndata: ${JSON.stringify(evt)}\n\n`);
   });
 
+  const unsubscribeChat = db.subscribeChatEvents(evt => {
+    const gEmail = (evt.thread.guestEmail || '').toLowerCase().trim();
+    const hEmail = (evt.thread.hostEmail || '').toLowerCase().trim();
+    if (isAdminViewer || gEmail === targetEmail || hEmail === targetEmail) {
+      res.write(`event: ${evt.kind}\ndata: ${JSON.stringify(evt)}\n\n`);
+    }
+  });
+
   const keepalive = setInterval(() => {
     const check = db.getSessionState(token, { touch: false });
     if (!check.user) {
@@ -4337,6 +4518,7 @@ app.get('/api/wallet/stream', (req, res) => {
       unsubscribePayment();
       unsubscribeActivity();
       unsubscribeEngagement();
+      unsubscribeChat();
       res.end();
       return;
     }
@@ -4349,6 +4531,7 @@ app.get('/api/wallet/stream', (req, res) => {
     unsubscribePayment();
     unsubscribeActivity();
     unsubscribeEngagement();
+    unsubscribeChat();
   });
 });
 

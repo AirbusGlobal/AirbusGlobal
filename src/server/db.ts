@@ -87,6 +87,11 @@ import {
   ListingCollectionJoin,
   TargetLikeRecord,
   AdvertRefundRecord,
+  ChatMessage,
+  NegotiationRecord,
+  NegotiationState,
+  NegotiationStep,
+  StoredQuoteRecord,
 } from './types';
 import { PLANS, AMENITY_GROUPS } from '../constants';
 import { audioLibraryService, FREE_AUDIO_LICENSES } from './services/audioLibraryService';
@@ -156,6 +161,14 @@ import {
 import {
   TranslationCacheAdapter,
 } from './services/translationService';
+import {
+  calculateQuote,
+  diffCalendarDays,
+  getListingDisplayPricing,
+  resolveActiveAcceptedNegotiation,
+  PriceQuote,
+  ListingDisplayPricing,
+} from '../shared/pricingEngine';
 
 export const DEFAULT_SETTINGS: PlatformSettings = {
   adPricePerDay: 100,
@@ -1800,6 +1813,22 @@ class DatabaseStore {
     followerCount?: number;
     updatedAt: number;
   }) => void>();
+  private chatListeners = new Set<(event: {
+    id: string;
+    kind: 'chat_message' | 'thread_update';
+    thread: ChatThread;
+    message?: ChatMessage;
+    negotiation?: NegotiationRecord;
+    ts: number;
+  }) => void>();
+  private recentChatEvents: Array<{
+    id: string;
+    kind: 'chat_message' | 'thread_update';
+    thread: ChatThread;
+    message?: ChatMessage;
+    negotiation?: NegotiationRecord;
+    ts: number;
+  }> = [];
   private paymentIndexById = new Map<string, PaymentRecord>();
   private paymentIndexByCode = new Map<string, PaymentRecord>();
   private userByEmailIndex = new Map<string, User>();
@@ -1836,6 +1865,7 @@ class DatabaseStore {
     this.ensurePortalCredentialSeeds();
     this.rebuildAuthIndexes();
     this.checkAllExpirations();
+    this.reconcileEngagementCounts({ autoRepair: true, actorEmail: 'startup' });
     this.checkUpcomingCheckinReminders();
     this.initShortServices();
   }
@@ -1952,6 +1982,69 @@ class DatabaseStore {
         logger.warn('engagement_listener_error', { error: String(err) });
       }
     });
+  }
+
+  public subscribeChatEvents(
+    listener: (event: {
+      id: string;
+      kind: 'chat_message' | 'thread_update';
+      thread: ChatThread;
+      message?: ChatMessage;
+      negotiation?: NegotiationRecord;
+      ts: number;
+    }) => void
+  ): () => void {
+    this.chatListeners.add(listener);
+    return () => {
+      this.chatListeners.delete(listener);
+    };
+  }
+
+  public emitChatEvent(
+    kind: 'chat_message' | 'thread_update',
+    thread: ChatThread,
+    opts?: { message?: ChatMessage; negotiation?: NegotiationRecord }
+  ) {
+    const cloneThread = JSON.parse(JSON.stringify(thread)) as ChatThread;
+    const evt = {
+      id: `chat_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      kind,
+      thread: cloneThread,
+      message: opts?.message ? (JSON.parse(JSON.stringify(opts.message)) as ChatMessage) : undefined,
+      negotiation: opts?.negotiation
+        ? (JSON.parse(JSON.stringify(opts.negotiation)) as NegotiationRecord)
+        : (cloneThread.negotiation ?? undefined),
+      ts: Date.now(),
+    };
+    this.recentChatEvents.unshift(evt);
+    if (this.recentChatEvents.length > 300) {
+      this.recentChatEvents.length = 300;
+    }
+    this.chatListeners.forEach(fn => {
+      try {
+        fn(evt);
+      } catch (err) {
+        logger.warn('chat_listener_error', { error: String(err) });
+      }
+    });
+  }
+
+  public getMissedChatEvents(sinceTs: number, viewerUser?: User | null) {
+    if (!viewerUser) return [];
+    const cutoff = Number(sinceTs) || 0;
+    const isAdmin = viewerUser.role === 'admin';
+    const emailLow = viewerUser.email.toLowerCase().trim();
+    return this.recentChatEvents
+      .filter(evt => {
+        if (evt.ts <= cutoff) return false;
+        if (isAdmin) return true;
+        return (
+          evt.thread.guestEmail.toLowerCase().trim() === emailLow ||
+          evt.thread.hostEmail.toLowerCase().trim() === emailLow
+        );
+      })
+      .slice()
+      .reverse();
   }
 
   public getMissedApprovedFeed(sinceTs: number, viewerUser?: User | null) {
@@ -3411,6 +3504,8 @@ class DatabaseStore {
           if (!parsed.autoShorts) parsed.autoShorts = [];
           if (!parsed.boosts) parsed.boosts = [];
           if (!parsed.sponsorSlots) parsed.sponsorSlots = [];
+          if (!parsed.quotes) parsed.quotes = [];
+          if (!parsed.negotiations) parsed.negotiations = [];
 
           // Ensure welcome gifts, host greetings, verified flag, and collection metadata are populated on loaded stays
           parsed.stays.forEach((s: Stay) => {
@@ -3952,6 +4047,8 @@ class DatabaseStore {
       advertRefunds: [],
       translationCache: {},
       engagementBaselines: {},
+      quotes: [],
+      negotiations: [],
       wishlists: [
         { userEmail: 'guest@airbus.ke', stayId: 's1' },
         { userEmail: 'guest@airbus.ke', stayId: 's4' },
@@ -4311,6 +4408,18 @@ class DatabaseStore {
     // 5. Strict advert expiry (never auto-extend)
     if (this.expireOverdueAdRequests(now)) {
       changed = true;
+    }
+
+    // 6. Expire overdue pending negotiations & prune stale quotes
+    if (this.checkNegotiationExpirations(now)) {
+      changed = true;
+    }
+    if (this.data.quotes && this.data.quotes.length > 0) {
+      const beforeLen = this.data.quotes.length;
+      this.data.quotes = this.data.quotes.filter(q => q.expiresAt > now - 3600 * 1000);
+      if (this.data.quotes.length !== beforeLen) {
+        changed = true;
+      }
     }
 
     if (stayFeedChanged) {
@@ -6852,46 +6961,61 @@ class DatabaseStore {
   public createBooking(booking: Booking): Booking {
     this.data.bookings.unshift(booking);
     const stay = this.getStayById(booking.stayId);
+    let updatedThread: ChatThread | undefined;
+    let bookingMsg: ChatMessage | undefined;
     if (stay && stay.ownerEmail) {
-      // Find or create chat thread between guest and host for this stay
+      const guestLow = booking.guestEmail.toLowerCase().trim();
+      const hostLow = stay.ownerEmail.toLowerCase().trim();
       let thread = this.data.threads.find(
         t =>
           t.stayId === stay.id &&
-          t.guestEmail.toLowerCase() === booking.guestEmail.toLowerCase() &&
-          t.hostEmail.toLowerCase() === stay.ownerEmail!.toLowerCase()
+          t.guestEmail.toLowerCase().trim() === guestLow &&
+          t.hostEmail.toLowerCase().trim() === hostLow
       );
 
+      const nightsCount = booking.nights || diffCalendarDays(booking.checkIn, booking.checkOut);
       if (!thread) {
         thread = {
-          id: 'th_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+          id: this.buildScopedThreadId(stay.id, guestLow),
           stayId: stay.id,
-          guestEmail: booking.guestEmail.toLowerCase(),
-          hostEmail: stay.ownerEmail.toLowerCase(),
+          guestEmail: guestLow,
+          hostEmail: hostLow,
+          checkIn: booking.checkIn,
+          checkOut: booking.checkOut,
+          nights: nightsCount,
           messages: [],
           unreadGuest: false,
           unreadHost: true,
           updatedAt: Date.now(),
         };
         this.data.threads.unshift(thread);
+      } else {
+        thread.checkIn = booking.checkIn;
+        thread.checkOut = booking.checkOut;
+        thread.nights = nightsCount;
       }
 
-      // Add booking context message at top of chat thread
-      thread.messages.push({
-        id: 'msg_b_' + Date.now(),
+      bookingMsg = {
+        id: `msg_b_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
         from: 'system',
         type: 'text',
-        text: `📌 New Reservation Context: ${booking.reference}\nDates: ${booking.checkIn} to ${booking.checkOut}\nGuests: ${booking.guests} | Total: ${booking.currency} ${booking.total.toLocaleString()}\nPayment: Guest pays on arrival outside the platform.`,
+        text: `📌 New Reservation Context: ${booking.reference}\nDates: ${booking.checkIn} to ${booking.checkOut} (${nightsCount} ${nightsCount === 1 ? 'night' : 'nights'})\nGuests: ${booking.guests} | Total: ${booking.currency} ${booking.total.toLocaleString()}\nPayment: Guest pays on arrival outside the platform.`,
+        checkIn: booking.checkIn,
+        checkOut: booking.checkOut,
+        nights: nightsCount,
         createdAt: Date.now(),
-      });
+      };
+      thread.messages.push(bookingMsg);
       thread.unreadHost = true;
       thread.updatedAt = Date.now();
+      updatedThread = thread;
 
       // Real-time host notification with deep-link opening chat thread
       this.createNotification({
-        id: 'notif_' + Date.now(),
+        id: `notif_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
         userEmail: stay.ownerEmail,
         title: 'New Booking Reservation',
-        message: `${booking.guestName} has booked your listing ${stay.title}`,
+        message: `${booking.guestName} has booked your listing ${stay.title} (${nightsCount} ${nightsCount === 1 ? 'night' : 'nights'}, ${booking.currency} ${booking.total.toLocaleString()}).`,
         read: false,
         link: `/#chat?thread=${thread.id}`,
         type: 'booking',
@@ -6899,6 +7023,9 @@ class DatabaseStore {
       });
     }
     this.save();
+    if (updatedThread && bookingMsg) {
+      this.emitChatEvent('chat_message', updatedThread, { message: bookingMsg });
+    }
     return booking;
   }
 
@@ -7009,18 +7136,230 @@ class DatabaseStore {
     return results;
   }
 
-  // --- Chat Threads & Negotiations ---
+  // --- Shared Quotes & Pricing Resolution ---
+  public getActiveAcceptedNegotiationForUser(
+    stayId: string,
+    guestEmail?: string,
+    checkIn?: string,
+    checkOut?: string
+  ): NegotiationRecord | null {
+    const cleanEmail = (guestEmail || '').toLowerCase().trim();
+    if (!cleanEmail || !stayId) return null;
+    this.checkNegotiationExpirations(Date.now());
+    const candidates = (this.data.negotiations || [])
+      .filter(
+        n =>
+          n.listingId === stayId &&
+          n.guestEmail.toLowerCase().trim() === cleanEmail &&
+          ((n.state || n.status) === 'ACCEPTED')
+      )
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+    for (const candidate of candidates) {
+      const resolved = resolveActiveAcceptedNegotiation(candidate, { checkIn, checkOut });
+      if (resolved) return candidate;
+    }
+    return null;
+  }
+
+  public computeAuthoritativeQuote(params: {
+    stayId: string;
+    checkIn?: string;
+    checkOut?: string;
+    guestEmail?: string;
+    paymentType?: 'full' | 'instalments';
+    instalmentCount?: number;
+  }): PriceQuote {
+    const stay = (this.data.stays || []).find(s => s.id === params.stayId);
+    if (!stay) {
+      const err: any = new Error('Listing not found.');
+      err.status = 404;
+      throw err;
+    }
+    const activeNeg = this.getActiveAcceptedNegotiationForUser(
+      stay.id,
+      params.guestEmail,
+      params.checkIn,
+      params.checkOut
+    );
+    return calculateQuote({
+      stay,
+      checkIn: params.checkIn,
+      checkOut: params.checkOut,
+      acceptedNegotiation: activeNeg,
+      paymentType: params.paymentType,
+      instalmentCount: params.instalmentCount,
+    });
+  }
+
+  public createQuoteRecord(params: {
+    stayId: string;
+    checkIn?: string;
+    checkOut?: string;
+    guestEmail?: string;
+    paymentType?: 'full' | 'instalments';
+    instalmentCount?: number;
+  }): { quote: PriceQuote; record: StoredQuoteRecord } {
+    if (params.checkIn && params.checkOut && diffCalendarDays(params.checkIn, params.checkOut) < 1) {
+      const err: any = new Error('Check-out date must be after check-in date.');
+      err.status = 400;
+      throw err;
+    }
+    const now = Date.now();
+    const quoteId = `q_${now}_${crypto.randomBytes(3).toString('hex')}`;
+    const expiresAt = now + 15 * 60 * 1000;
+    const baseQuote = this.computeAuthoritativeQuote(params);
+    const quote: PriceQuote = {
+      ...baseQuote,
+      quoteId,
+      expiresAt,
+    };
+    if (!this.data.quotes) this.data.quotes = [];
+    const record: StoredQuoteRecord = {
+      ...quote,
+      quoteId,
+      expiresAt,
+      checkIn: params.checkIn || '',
+      checkOut: params.checkOut || '',
+      guests: 2,
+      createdAt: now,
+      guestEmail: params.guestEmail ? params.guestEmail.toLowerCase().trim() : undefined,
+      paymentType: params.paymentType || 'full',
+      instalmentCount: params.instalmentCount,
+    };
+    this.data.quotes.unshift(record);
+    if (this.data.quotes.length > 500) {
+      this.data.quotes.length = 500;
+    }
+    this.save();
+    return { quote, record };
+  }
+
+  public getQuoteById(quoteId: string): StoredQuoteRecord | undefined {
+    return (this.data.quotes || []).find(q => q.quoteId === quoteId);
+  }
+
+  // --- Chat Threads & Negotiations (Scoped + State Machine) ---
+  public buildScopedThreadId(stayId: string, guestEmail: string): string {
+    const clean = (guestEmail || '').toLowerCase().trim();
+    const hash = crypto.createHash('md5').update(`${stayId}::${clean}`).digest('hex').slice(0, 10);
+    return `th_${stayId}_${hash}`;
+  }
+
+  public isThreadParticipant(thread: ChatThread, user: User | null | undefined): boolean {
+    if (!user) return false;
+    if (user.role === 'admin') return true;
+    const emailLow = user.email.toLowerCase().trim();
+    return (
+      thread.guestEmail.toLowerCase().trim() === emailLow ||
+      thread.hostEmail.toLowerCase().trim() === emailLow
+    );
+  }
+
   public getThreads(email?: string): ChatThread[] {
-    if (!email) return this.data.threads;
-    const low = email.toLowerCase();
-    return this.data.threads.filter(t => t.guestEmail.toLowerCase() === low || t.hostEmail.toLowerCase() === low);
+    this.checkNegotiationExpirations(Date.now());
+    const threads = this.data.threads || [];
+    if (!email) return threads;
+    const low = email.toLowerCase().trim();
+    return threads.filter(
+      t => t.guestEmail.toLowerCase().trim() === low || t.hostEmail.toLowerCase().trim() === low
+    );
   }
 
   public getThread(id: string): ChatThread | undefined {
-    return this.data.threads.find(t => t.id === id || t.stayId === id);
+    return (this.data.threads || []).find(t => t.id === id);
+  }
+
+  public getScopedThread(
+    idOrStayId: string,
+    viewer: User,
+    opts?: { create?: boolean; guestEmail?: string }
+  ): { thread: ChatThread | null; stay?: Stay } {
+    const threads = this.data.threads || [];
+    const viewerLow = viewer.email.toLowerCase().trim();
+
+    // 1. Exact thread ID lookup with strict participant check
+    const byId = threads.find(t => t.id === idOrStayId);
+    if (byId) {
+      if (!this.isThreadParticipant(byId, viewer)) {
+        const err: any = new Error('Forbidden: You are not a participant in this conversation.');
+        err.status = 403;
+        throw err;
+      }
+      const stay = (this.data.stays || []).find(s => s.id === byId.stayId);
+      return { thread: byId, stay };
+    }
+
+    // 2. Lookup by stayId scoped to guestEmail
+    const stay = (this.data.stays || []).find(s => s.id === idOrStayId);
+    if (!stay) {
+      const err: any = new Error('Conversation or listing not found.');
+      err.status = 404;
+      throw err;
+    }
+
+    const hostLow = (stay.ownerEmail || 'owner@airbus.ke').toLowerCase().trim();
+    const isHostOrAdmin = viewer.role === 'admin' || viewerLow === hostLow;
+
+    const requestedGuestLow = opts?.guestEmail ? opts.guestEmail.toLowerCase().trim() : '';
+    if (requestedGuestLow && !isHostOrAdmin && requestedGuestLow !== viewerLow) {
+      const err: any = new Error('Forbidden: Cannot access another guest conversation.');
+      err.status = 403;
+      throw err;
+    }
+
+    const targetGuestLow = requestedGuestLow || (!isHostOrAdmin ? viewerLow : '');
+
+    let found: ChatThread | undefined;
+    if (targetGuestLow) {
+      found = threads.find(
+        t => t.stayId === stay.id && t.guestEmail.toLowerCase().trim() === targetGuestLow
+      );
+    } else {
+      // Host accessing by stayId without specifying guestEmail: return most recently updated thread for this stay
+      const stayThreads = threads
+        .filter(t => t.stayId === stay.id && (viewer.role === 'admin' || t.hostEmail.toLowerCase().trim() === hostLow))
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      found = stayThreads[0];
+    }
+
+    if (found) {
+      if (!this.isThreadParticipant(found, viewer)) {
+        const err: any = new Error('Forbidden: You are not a participant in this conversation.');
+        err.status = 403;
+        throw err;
+      }
+      return { thread: found, stay };
+    }
+
+    if (!opts?.create) {
+      return { thread: null, stay };
+    }
+
+    const newGuestEmail = targetGuestLow || viewerLow;
+    if (newGuestEmail === hostLow && viewer.role !== 'admin') {
+      const err: any = new Error('Hosts cannot initiate a guest chat with their own listing without selecting a guest.');
+      err.status = 400;
+      throw err;
+    }
+
+    const newThread: ChatThread = {
+      id: this.buildScopedThreadId(stay.id, newGuestEmail),
+      stayId: stay.id,
+      guestEmail: newGuestEmail,
+      hostEmail: hostLow,
+      messages: [],
+      unreadGuest: false,
+      unreadHost: false,
+      updatedAt: Date.now(),
+    };
+    if (!this.data.threads) this.data.threads = [];
+    this.data.threads.unshift(newThread);
+    return { thread: newThread, stay };
   }
 
   public saveThread(thread: ChatThread) {
+    if (!this.data.threads) this.data.threads = [];
     const idx = this.data.threads.findIndex(t => t.id === thread.id);
     if (idx >= 0) {
       this.data.threads[idx] = thread;
@@ -7028,6 +7367,560 @@ class DatabaseStore {
       this.data.threads.unshift(thread);
     }
     this.save();
+  }
+
+  public markThreadRead(threadId: string, viewer: User): ChatThread {
+    const { thread } = this.getScopedThread(threadId, viewer, { create: false });
+    if (!thread) {
+      const err: any = new Error('Conversation not found.');
+      err.status = 404;
+      throw err;
+    }
+    const viewerLow = viewer.email.toLowerCase().trim();
+    let changed = false;
+    if (thread.guestEmail.toLowerCase().trim() === viewerLow && thread.unreadGuest) {
+      thread.unreadGuest = false;
+      changed = true;
+    }
+    if (thread.hostEmail.toLowerCase().trim() === viewerLow && thread.unreadHost) {
+      thread.unreadHost = false;
+      changed = true;
+    }
+    if (changed) {
+      this.save();
+      this.emitChatEvent('thread_update', thread);
+    }
+    return thread;
+  }
+
+  public checkNegotiationExpirations(now: number = Date.now()): boolean {
+    if (!this.data.negotiations) this.data.negotiations = [];
+    let changed = false;
+
+    for (const neg of this.data.negotiations) {
+      if ((neg.state === 'OFFERED' || neg.state === 'COUNTERED') && neg.expiresAt <= now) {
+        neg.state = 'EXPIRED';
+        neg.updatedAt = now;
+        const step: NegotiationStep = {
+          actor: 'system',
+          action: 'EXPIRE',
+          pricePerNight: neg.currentOfferPerNight,
+          note: 'Offer expired after 24 hours. Listing returned to standard pricing.',
+          createdAt: now,
+        };
+        neg.history = [...(neg.history || []), step];
+        changed = true;
+
+        const thread = (this.data.threads || []).find(t => t.id === neg.threadId);
+        if (thread) {
+          const expireMsg: ChatMessage = {
+            id: `m_exp_${now}_${crypto.randomBytes(2).toString('hex')}`,
+            from: 'system',
+            type: 'expire',
+            text: `Offer of KES ${neg.currentOfferPerNight.toLocaleString()} / night expired after 24 hours. Price returned to normal.`,
+            amount: neg.currentOfferPerNight,
+            status: 'expired',
+            createdAt: now,
+          };
+          thread.messages.push(expireMsg);
+          thread.negotiation = neg;
+          thread.unreadGuest = true;
+          thread.unreadHost = true;
+          thread.updatedAt = now;
+
+          this.createNotification({
+            id: `notif_nexp_g_${now}_${crypto.randomBytes(2).toString('hex')}`,
+            userEmail: thread.guestEmail,
+            title: 'Price Offer Expired',
+            message: expireMsg.text || '',
+            read: false,
+            link: `/#chat?thread=${thread.id}`,
+            type: 'system',
+            createdAt: now,
+          });
+          this.emitChatEvent('chat_message', thread, { message: expireMsg, negotiation: neg });
+        }
+      }
+    }
+    return changed;
+  }
+
+  private upsertThreadNegotiation(
+    thread: ChatThread,
+    stay: Stay,
+    actorRole: 'guest' | 'host',
+    actionType: 'OFFER' | 'COUNTER',
+    amountPerNight: number,
+    note: string,
+    checkIn: string | undefined,
+    checkOut: string | undefined,
+    now: number
+  ): NegotiationRecord {
+    if (!this.data.negotiations) this.data.negotiations = [];
+    const nights =
+      checkIn && checkOut ? diffCalendarDays(checkIn, checkOut) : thread.nights || 1;
+    const basePricing = getListingDisplayPricing(stay);
+    const quote = calculateQuote({
+      stay,
+      checkIn,
+      checkOut,
+      agreedNightlyPriceOverride: amountPerNight,
+    });
+
+    const expiresAt = now + 24 * 60 * 60 * 1000;
+    const step: NegotiationStep = {
+      actor: actorRole,
+      action: actionType,
+      pricePerNight: Math.round(amountPerNight),
+      note,
+      createdAt: now,
+    };
+
+    let neg = this.data.negotiations.find(
+      n => n.threadId === thread.id && (n.state === 'OFFERED' || n.state === 'COUNTERED')
+    );
+
+    if (!neg) {
+      neg = {
+        id: `neg_${now}_${crypto.randomBytes(3).toString('hex')}`,
+        listingId: stay.id,
+        threadId: thread.id,
+        guestEmail: thread.guestEmail,
+        hostEmail: thread.hostEmail,
+        checkIn: checkIn || thread.checkIn,
+        checkOut: checkOut || thread.checkOut,
+        nights,
+        listedPricePerNight: basePricing.finalPricePerNight,
+        currentOfferPerNight: Math.round(amountPerNight),
+        proposedBy: actorRole,
+        state: actionType === 'COUNTER' ? 'COUNTERED' : 'OFFERED',
+        history: [step],
+        expiresAt,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.data.negotiations.unshift(neg);
+    } else {
+      neg.state = actionType === 'COUNTER' ? 'COUNTERED' : 'OFFERED';
+      neg.proposedBy = actorRole;
+      neg.currentOfferPerNight = Math.round(amountPerNight);
+      neg.agreedPricePerNight = undefined;
+      neg.agreedTotal = undefined;
+      if (checkIn) neg.checkIn = checkIn;
+      if (checkOut) neg.checkOut = checkOut;
+      neg.nights = nights;
+      neg.expiresAt = expiresAt;
+      neg.updatedAt = now;
+      neg.history = [...(neg.history || []), step];
+    }
+
+    if (checkIn) thread.checkIn = checkIn;
+    if (checkOut) thread.checkOut = checkOut;
+    thread.nights = nights;
+    thread.negotiation = neg;
+    // Keep last calculated quote metadata available for preview
+    neg.agreedTotal = undefined;
+    void quote;
+    return neg;
+  }
+
+  public postThreadMessage(params: {
+    threadIdOrStayId: string;
+    actor: User;
+    type?: 'text' | 'offer' | 'counter';
+    text?: string;
+    amount?: number;
+    checkIn?: string;
+    checkOut?: string;
+    guestEmail?: string;
+    idempotencyKey?: string;
+    requestId?: string;
+  }): { thread: ChatThread; message: ChatMessage; negotiation?: NegotiationRecord; deduplicated?: boolean } {
+    this.checkNegotiationExpirations(Date.now());
+    const { thread, stay } = this.getScopedThread(params.threadIdOrStayId, params.actor, {
+      create: true,
+      guestEmail: params.guestEmail,
+    });
+    if (!thread || !stay) {
+      const err: any = new Error('Listing or conversation not found.');
+      err.status = 404;
+      throw err;
+    }
+
+    // Deduplicate identical retries via idempotencyKey
+    if (params.idempotencyKey) {
+      const dupMsg = thread.messages.find(m => m.idempotencyKey === params.idempotencyKey);
+      if (dupMsg) {
+        return { thread, message: dupMsg, negotiation: thread.negotiation ?? undefined, deduplicated: true };
+      }
+    }
+
+    const msgType = params.type || 'text';
+    const actorLow = params.actor.email.toLowerCase().trim();
+    const isHost = actorLow === thread.hostEmail.toLowerCase().trim();
+    const isGuest = actorLow === thread.guestEmail.toLowerCase().trim();
+    const fromRole: 'host' | 'guest' = isHost ? 'host' : 'guest';
+
+    const cleanText = String(params.text || '').trim();
+    const numericAmount = params.amount !== undefined && params.amount !== null ? Math.round(Number(params.amount)) : undefined;
+
+    if (msgType === 'text' && !cleanText) {
+      const err: any = new Error('Message text cannot be empty.');
+      err.status = 400;
+      throw err;
+    }
+    if ((msgType === 'offer' || msgType === 'counter') && (!numericAmount || !Number.isFinite(numericAmount) || numericAmount <= 0)) {
+      const err: any = new Error('Please enter a valid offer amount per night.');
+      err.status = 400;
+      throw err;
+    }
+    if (msgType === 'offer' && isHost && !isGuest) {
+      const err: any = new Error('Use counter-offer when proposing a rate as host.');
+      err.status = 400;
+      throw err;
+    }
+
+    if (params.checkIn && params.checkOut) {
+      const n = diffCalendarDays(params.checkIn, params.checkOut);
+      if (n < 1) {
+        const err: any = new Error('Check-out date must be after check-in date.');
+        err.status = 400;
+        throw err;
+      }
+      thread.checkIn = params.checkIn;
+      thread.checkOut = params.checkOut;
+      thread.nights = n;
+    }
+
+    const now = Date.now();
+    const nights = thread.nights || (thread.checkIn && thread.checkOut ? diffCalendarDays(thread.checkIn, thread.checkOut) : 1);
+    let neg: NegotiationRecord | undefined = thread.negotiation ?? undefined;
+
+    if (msgType === 'offer' || msgType === 'counter') {
+      thread.messages.forEach(m => {
+        if ((m.type === 'offer' || m.type === 'counter') && m.status === 'pending') {
+          m.status = 'countered';
+        }
+      });
+      neg = this.upsertThreadNegotiation(
+        thread,
+        stay,
+        fromRole,
+        msgType === 'counter' ? 'COUNTER' : 'OFFER',
+        numericAmount!,
+        cleanText || (msgType === 'counter' ? `Host proposed KES ${numericAmount!.toLocaleString()} / night.` : `Offered KES ${numericAmount!.toLocaleString()} / night.`),
+        params.checkIn || thread.checkIn,
+        params.checkOut || thread.checkOut,
+        now
+      );
+    }
+
+    const defaultMsgText =
+      msgType === 'counter' && numericAmount
+        ? `Host proposed KES ${numericAmount.toLocaleString()} / night.`
+        : msgType === 'offer' && numericAmount
+        ? cleanText || `Guest offered KES ${numericAmount.toLocaleString()} / night for ${nights} ${nights === 1 ? 'night' : 'nights'}.`
+        : cleanText;
+
+    const newMsg: ChatMessage = {
+      id: `m_${now}_${crypto.randomBytes(3).toString('hex')}`,
+      from: fromRole,
+      type: msgType,
+      text: cleanText || defaultMsgText,
+      amount: numericAmount,
+      checkIn: thread.checkIn,
+      checkOut: thread.checkOut,
+      nights,
+      status: msgType === 'offer' || msgType === 'counter' ? 'pending' : undefined,
+      expiresAt: msgType === 'offer' || msgType === 'counter' ? now + 24 * 60 * 60 * 1000 : undefined,
+      idempotencyKey: params.idempotencyKey,
+      requestId: params.requestId,
+      createdAt: now,
+    };
+
+    thread.messages.push(newMsg);
+    thread.updatedAt = now;
+    if (isHost) {
+      thread.unreadGuest = true;
+      thread.unreadHost = false;
+    } else {
+      thread.unreadHost = true;
+      thread.unreadGuest = false;
+    }
+
+    const recipientEmail = isHost ? thread.guestEmail : thread.hostEmail;
+    this.createNotification({
+      id: `notif_msg_${now}_${crypto.randomBytes(2).toString('hex')}`,
+      userEmail: recipientEmail,
+      title:
+        msgType === 'counter'
+          ? `Counter-offer for ${stay.title}`
+          : msgType === 'offer'
+          ? `New Price Offer for ${stay.title}`
+          : `New Message: ${stay.title}`,
+      message: newMsg.text || '',
+      read: false,
+      link: `/#chat?thread=${thread.id}`,
+      type: 'chat',
+      createdAt: now,
+    });
+
+    this.save();
+    this.emitChatEvent('chat_message', thread, { message: newMsg, negotiation: neg });
+    return { thread, message: newMsg, negotiation: neg };
+  }
+
+  public actOnNegotiation(params: {
+    threadIdOrStayId: string;
+    negotiationId?: string;
+    actor: User;
+    action: 'accept' | 'decline' | 'withdraw' | 'counter';
+    counterAmount?: number;
+    note?: string;
+    checkIn?: string;
+    checkOut?: string;
+    idempotencyKey?: string;
+    requestId?: string;
+  }): { thread: ChatThread; message: ChatMessage; negotiation: NegotiationRecord; quote?: PriceQuote } {
+    const now = Date.now();
+    this.checkNegotiationExpirations(now);
+
+    let resolvedIdOrStay = params.threadIdOrStayId;
+    let resolvedNegotiationId = params.negotiationId;
+    if (resolvedIdOrStay.startsWith('neg_') && !this.getThread(resolvedIdOrStay)) {
+      const matchedNeg = (this.data.negotiations || []).find(n => n.id === resolvedIdOrStay);
+      if (matchedNeg) {
+        resolvedIdOrStay = matchedNeg.threadId;
+        resolvedNegotiationId = resolvedNegotiationId || matchedNeg.id;
+      }
+    }
+
+    const { thread, stay } = this.getScopedThread(resolvedIdOrStay, params.actor, { create: false });
+    if (!thread || !stay) {
+      const err: any = new Error('Conversation not found.');
+      err.status = 404;
+      throw err;
+    }
+
+    if (params.idempotencyKey) {
+      const dupMsg = thread.messages.find(m => m.idempotencyKey === params.idempotencyKey);
+      if (dupMsg && thread.negotiation) {
+        return { thread, message: dupMsg, negotiation: thread.negotiation };
+      }
+    }
+
+    if (params.action === 'counter') {
+      const res = this.postThreadMessage({
+        threadIdOrStayId: thread.id,
+        actor: params.actor,
+        type: 'counter',
+        amount: params.counterAmount,
+        text: params.note || `Host proposed KES ${Math.round(Number(params.counterAmount || 0)).toLocaleString()} / night.`,
+        checkIn: params.checkIn,
+        checkOut: params.checkOut,
+        idempotencyKey: params.idempotencyKey,
+        requestId: params.requestId,
+      });
+      return {
+        thread: res.thread,
+        message: res.message,
+        negotiation: res.negotiation!,
+      };
+    }
+
+    if (!this.data.negotiations) this.data.negotiations = [];
+    let neg = resolvedNegotiationId
+      ? this.data.negotiations.find(n => n.id === resolvedNegotiationId && n.threadId === thread.id)
+      : this.data.negotiations.find(n => n.threadId === thread.id && (n.state === 'OFFERED' || n.state === 'COUNTERED')) || thread.negotiation;
+
+    // Legacy fallback if thread had a pending message without a formal NegotiationRecord
+    const lastPendingMsg = [...thread.messages]
+      .reverse()
+      .find(m => (m.type === 'offer' || m.type === 'counter') && m.status === 'pending');
+
+    if (!neg && lastPendingMsg && lastPendingMsg.amount) {
+      neg = this.upsertThreadNegotiation(
+        thread,
+        stay,
+        lastPendingMsg.from === 'host' ? 'host' : 'guest',
+        lastPendingMsg.type === 'counter' ? 'COUNTER' : 'OFFER',
+        lastPendingMsg.amount,
+        lastPendingMsg.text || '',
+        lastPendingMsg.checkIn || thread.checkIn,
+        lastPendingMsg.checkOut || thread.checkOut,
+        lastPendingMsg.createdAt || now
+      );
+    }
+
+    if (!neg) {
+      const err: any = new Error('No active negotiation offer found in this conversation.');
+      err.status = 404;
+      throw err;
+    }
+
+    if (neg.state === 'EXPIRED' || (neg.expiresAt <= now && (neg.state === 'OFFERED' || neg.state === 'COUNTERED'))) {
+      neg.state = 'EXPIRED';
+      neg.updatedAt = now;
+      thread.negotiation = neg;
+      this.save();
+      const err: any = new Error('This offer has expired after 24 hours. Price returned to the standard listing rate.');
+      err.status = 409;
+      throw err;
+    }
+
+    const actorLow = params.actor.email.toLowerCase().trim();
+    const isHost = actorLow === thread.hostEmail.toLowerCase().trim();
+    const isAdmin = params.actor.role === 'admin';
+    const fromRole: 'host' | 'guest' = isHost ? 'host' : 'guest';
+
+    if (params.action === 'withdraw') {
+      if (neg.proposedBy !== fromRole && !isAdmin) {
+        const err: any = new Error('Only the party who submitted the pending offer can withdraw it.');
+        err.status = 403;
+        throw err;
+      }
+      if (neg.state !== 'OFFERED' && neg.state !== 'COUNTERED') {
+        const err: any = new Error('Only a pending offer can be withdrawn.');
+        err.status = 409;
+        throw err;
+      }
+      neg.state = 'WITHDRAWN';
+      neg.updatedAt = now;
+      neg.history.push({
+        actor: fromRole,
+        action: 'WITHDRAW',
+        pricePerNight: neg.currentOfferPerNight,
+        note: params.note || 'Offer withdrawn.',
+        createdAt: now,
+      });
+      if (lastPendingMsg) lastPendingMsg.status = 'withdrawn';
+      const msg: ChatMessage = {
+        id: `m_${now}_${crypto.randomBytes(3).toString('hex')}`,
+        from: fromRole,
+        type: 'withdraw',
+        text: params.note || 'Offer withdrawn.',
+        amount: neg.currentOfferPerNight,
+        status: 'withdrawn',
+        idempotencyKey: params.idempotencyKey,
+        requestId: params.requestId,
+        createdAt: now,
+      };
+      thread.messages.push(msg);
+      thread.negotiation = neg;
+      thread.updatedAt = now;
+      if (isHost) thread.unreadGuest = true;
+      else thread.unreadHost = true;
+      this.save();
+      this.emitChatEvent('chat_message', thread, { message: msg, negotiation: neg });
+      return { thread, message: msg, negotiation: neg };
+    }
+
+    // accept or decline
+    if (neg.state !== 'OFFERED' && neg.state !== 'COUNTERED') {
+      const err: any = new Error(`Offer is already ${neg.state.toLowerCase()}.`);
+      err.status = 409;
+      throw err;
+    }
+    if (neg.proposedBy === fromRole && !isAdmin) {
+      const err: any = new Error('You cannot approve or decline your own pending proposal. Wait for the other party.');
+      err.status = 403;
+      throw err;
+    }
+
+    const effectiveCheckIn = params.checkIn || neg.checkIn || thread.checkIn;
+    const effectiveCheckOut = params.checkOut || neg.checkOut || thread.checkOut;
+    const nights =
+      effectiveCheckIn && effectiveCheckOut
+        ? Math.max(1, diffCalendarDays(effectiveCheckIn, effectiveCheckOut))
+        : Math.max(1, neg.nights || thread.nights || 1);
+
+    let msgText = '';
+    let computedQuote: PriceQuote | undefined;
+
+    if (params.action === 'accept') {
+      neg.state = 'ACCEPTED';
+      neg.agreedPricePerNight = neg.currentOfferPerNight;
+      computedQuote = calculateQuote({
+        stay,
+        checkIn: effectiveCheckIn,
+        checkOut: effectiveCheckOut,
+        agreedNightlyPriceOverride: neg.agreedPricePerNight,
+      });
+      neg.agreedTotal = computedQuote.total;
+      neg.nights = computedQuote.nights;
+      neg.updatedAt = now;
+
+      msgText = isHost || isAdmin
+        ? `Host approved your price of KES ${neg.agreedPricePerNight.toLocaleString()} / night. Your new total for ${computedQuote.nights} ${computedQuote.nights === 1 ? 'night' : 'nights'} is KES ${computedQuote.total.toLocaleString()}.`
+        : `Guest accepted host offer of KES ${neg.agreedPricePerNight.toLocaleString()} / night. Your new total for ${computedQuote.nights} ${computedQuote.nights === 1 ? 'night' : 'nights'} is KES ${computedQuote.total.toLocaleString()}.`;
+
+      neg.history.push({
+        actor: isAdmin && !isHost ? 'admin' : fromRole,
+        action: 'ACCEPT',
+        pricePerNight: neg.agreedPricePerNight,
+        note: params.note || msgText,
+        createdAt: now,
+      });
+      if (lastPendingMsg) lastPendingMsg.status = 'accepted';
+    } else {
+      neg.state = 'DECLINED';
+      neg.agreedPricePerNight = undefined;
+      neg.agreedTotal = undefined;
+      neg.updatedAt = now;
+
+      msgText = isHost || isAdmin ? 'Host declined your offer.' : 'Guest declined host proposal.';
+      neg.history.push({
+        actor: isAdmin && !isHost ? 'admin' : fromRole,
+        action: 'DECLINE',
+        pricePerNight: neg.currentOfferPerNight,
+        note: params.note || msgText,
+        createdAt: now,
+      });
+      if (lastPendingMsg) lastPendingMsg.status = 'declined';
+    }
+
+    const msg: ChatMessage = {
+      id: `m_${now}_${crypto.randomBytes(3).toString('hex')}`,
+      from: fromRole,
+      type: params.action === 'accept' ? 'accept' : 'decline',
+      text: params.note ? `${msgText} (${params.note})` : msgText,
+      amount: neg.currentOfferPerNight,
+      checkIn: effectiveCheckIn,
+      checkOut: effectiveCheckOut,
+      nights,
+      status: params.action === 'accept' ? 'accepted' : 'declined',
+      idempotencyKey: params.idempotencyKey,
+      requestId: params.requestId,
+      createdAt: now,
+    };
+
+    thread.messages.push(msg);
+    thread.negotiation = neg;
+    thread.nights = nights;
+    thread.updatedAt = now;
+    if (isHost) {
+      thread.unreadGuest = true;
+      thread.unreadHost = false;
+    } else {
+      thread.unreadHost = true;
+      thread.unreadGuest = false;
+    }
+
+    const notifyTarget = isHost ? thread.guestEmail : thread.hostEmail;
+    this.createNotification({
+      id: `notif_neg_${now}_${crypto.randomBytes(2).toString('hex')}`,
+      userEmail: notifyTarget,
+      title: params.action === 'accept' ? `Price Offer Approved: ${stay.title}` : `Price Offer Declined: ${stay.title}`,
+      message: msgText,
+      read: false,
+      link: `/#chat?thread=${thread.id}`,
+      type: 'chat',
+      createdAt: now,
+    });
+
+    this.save();
+    this.emitChatEvent('chat_message', thread, { message: msg, negotiation: neg });
+    return { thread, message: msg, negotiation: neg, quote: computedQuote };
   }
 
   // --- Reviews ---
@@ -9378,8 +10271,19 @@ class DatabaseStore {
     }
 
     this.assertViewerCanEngageTarget(targetType, target, uId, actorUser);
-    // Reject liking non-approved items even by owner if strict moderation rules apply; only approved items carry public likes unless owner?
-    // Wait: Part D says: "PENDING / DECLINED items should return 403/404 for non-owners/non-admins" which assertViewerCanEngageTarget checks.
+    if (targetType === 'listing') {
+      const ownerEmail = this.getTargetOwnerEmail('listing', target);
+      if (ownerEmail && ownerEmail === uId) {
+        const err: any = new Error('Hosts cannot like their own listing.');
+        err.status = 403;
+        throw err;
+      }
+      if (!this.isStayApprovedPublic(target) && actorUser?.role !== 'admin') {
+        const err: any = new Error('Only approved listings can be liked.');
+        err.status = 403;
+        throw err;
+      }
+    }
 
     if (!this.data.targetLikes) this.data.targetLikes = [];
     if (!this.data.listingLikes) this.data.listingLikes = [];
@@ -9640,7 +10544,12 @@ class DatabaseStore {
     const isFollowing = this.isUserFollowingOwner(viewerId, ownerEmail);
     const uniqueLikers = new Set(
       (this.data.targetLikes || [])
-        .filter(l => l.targetType === 'listing' && l.targetId === listingId)
+        .filter(
+          l =>
+            l.targetType === 'listing' &&
+            l.targetId === listingId &&
+            (!ownerEmail || l.userId.toLowerCase().trim() !== ownerEmail)
+        )
         .map(l => l.userId.toLowerCase().trim())
     );
     const likesCount = Math.max(0, this.getEngagementBaseline(`stayLikes:${listingId}`) + uniqueLikers.size);
@@ -9675,9 +10584,30 @@ class DatabaseStore {
 
     for (const s of this.data.stays || []) {
       checkedCount += 1;
+      const stayOwnerLow = this.resolveOwnerEmail(s.ownerEmail || '');
+      if (stayOwnerLow) {
+        const hadOwnerSelfTargetLike = this.data.targetLikes.some(
+          l => l.targetType === 'listing' && l.targetId === s.id && l.userId.toLowerCase().trim() === stayOwnerLow
+        );
+        if (hadOwnerSelfTargetLike && autoRepair) {
+          this.data.targetLikes = this.data.targetLikes.filter(
+            l => !(l.targetType === 'listing' && l.targetId === s.id && l.userId.toLowerCase().trim() === stayOwnerLow)
+          );
+          if (this.data.listingLikes) {
+            this.data.listingLikes = this.data.listingLikes.filter(
+              l => !(l.listingId === s.id && l.userId.toLowerCase().trim() === stayOwnerLow)
+            );
+          }
+        }
+      }
       const likers = new Set(
         this.data.targetLikes
-          .filter(l => l.targetType === 'listing' && l.targetId === s.id)
+          .filter(
+            l =>
+              l.targetType === 'listing' &&
+              l.targetId === s.id &&
+              (!stayOwnerLow || l.userId.toLowerCase().trim() !== stayOwnerLow)
+          )
           .map(l => l.userId.toLowerCase().trim())
       );
       const expectedLikes = this.getEngagementBaseline(`stayLikes:${s.id}`) + likers.size;

@@ -1557,7 +1557,7 @@
       "hostPhone": "+254 722 987 654",
       "whatsapp": "254722987654",
       "minNights": 2,
-      "views": 1590,
+      "views": 1592,
       "likesCount": 245,
       "commentsCount": 0,
       "hostFollowerCount": 382,
@@ -1724,7 +1724,8 @@
       "currency": "KES",
       "status": "confirmed",
       "note": "Arriving around 3 PM from JKIA airport. Excited for the city view!",
-      "createdAt": 1795701911200
+      "createdAt": 1795701911200,
+      "nights": 3
     },
     {
       "id": "b_demo_upcoming_24h",
@@ -1746,7 +1747,8 @@
         "Kenyan Safari Kahawa & Fresh Ground Beans",
         "Fresh Coconut Water & Tropical Basket"
       ],
-      "createdAt": 1795788311200
+      "createdAt": 1795788311200,
+      "nights": 2
     },
     {
       "id": "b_demo_2",
@@ -1764,7 +1766,8 @@
       "currency": "KES",
       "status": "requested",
       "note": "Family beach holiday. Looking forward to enjoying the infinity pool.",
-      "createdAt": 1795831511201
+      "createdAt": 1795831511201,
+      "nights": 4
     }
   ],
   "reviews": [
@@ -3153,7 +3156,20 @@
   ],
   "follows": [],
   "listingLikes": [],
-  "listingViews": [],
+  "listingViews": [
+    {
+      "id": "tv_1796987716823_e0e395",
+      "listingId": "s_ww_3",
+      "sessionId": "anon_8daf86ec490299e5586f",
+      "createdAt": 1796987716823
+    },
+    {
+      "id": "tv_1796987720654_74c8f5",
+      "listingId": "s_ww_3",
+      "sessionId": "vs_mxhayzok_fa0l7kdd",
+      "createdAt": 1796987720654
+    }
+  ],
   "autoShorts": [],
   "boosts": [],
   "sponsorSlots": [],
@@ -15250,7 +15266,7 @@
   "subscriptionNotificationKeys": [],
   "passwordResetTokens": [],
   "authConsistencyReport": {
-    "checkedAt": 1796980880025,
+    "checkedAt": 1796988318490,
     "totalUsers": 3,
     "guestUsers": 1,
     "hostUsers": 1,
@@ -15282,7 +15298,22 @@
       "createdAt": 1795010711201
     }
   ],
-  "targetViews": [],
+  "targetViews": [
+    {
+      "id": "tv_1796987716823_e0e395",
+      "targetType": "listing",
+      "targetId": "s_ww_3",
+      "sessionId": "anon_8daf86ec490299e5586f",
+      "createdAt": 1796987716823
+    },
+    {
+      "id": "tv_1796987720654_74c8f5",
+      "targetType": "listing",
+      "targetId": "s_ww_3",
+      "sessionId": "vs_mxhayzok_fa0l7kdd",
+      "createdAt": 1796987720654
+    }
+  ],
   "advertRefunds": [],
   "translationCache": {},
   "engagementBaselines": {
@@ -15341,7 +15372,7 @@
     "profileViews:tdp_6": 220
   },
   "listingVisibilityGuardReport": {
-    "checkedAt": 1796891041333,
+    "checkedAt": 1796988018479,
     "totalStays": 16,
     "approvedStays": 16,
     "visibleInPublicFeed": 16,

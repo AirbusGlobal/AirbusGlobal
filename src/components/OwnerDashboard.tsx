@@ -14,8 +14,10 @@ import {
   ShortAudioConfig,
   PaymentRecord,
   AdRequest,
+  ChatThread,
 } from '../types';
 import { api } from '../api';
+import { diffCalendarDays } from '../shared/pricingEngine';
 import { SharedVideoPlayer } from './shared/SharedVideoPlayer';
 import {
   MPESA_CONFIG,
@@ -69,6 +71,8 @@ import {
   Captions,
   X,
   Loader2,
+  MessageSquare,
+  BadgeDollarSign,
 } from 'lucide-react';
 import { AMENITY_GROUPS, PLANS } from '../constants';
 import { extractYouTubeId, getYouTubeThumbnailUrl, isYouTubeUrl } from '../utils/youtube';
@@ -98,6 +102,9 @@ interface OwnerDashboardProps {
   onNavigateToShorts?: () => void;
   onRefreshWallet?: () => void;
   walletRefreshTick?: number;
+  threads?: ChatThread[];
+  initialTab?: 'listings' | 'drafts' | 'reservations' | 'messages' | 'promotions' | 'adverts' | 'wallet' | 'shorts' | 'new-stay' | 'insights';
+  onOpenChatThread?: (thread: ChatThread) => void;
   showToast?: (msg: string) => void;
 }
 
@@ -121,9 +128,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   onNavigateToShorts,
   onRefreshWallet,
   walletRefreshTick = 0,
+  threads = [],
+  initialTab,
+  onOpenChatThread,
   showToast,
 }) => {
-  const [activeTab, setActiveTab] = useState<'listings' | 'drafts' | 'reservations' | 'promotions' | 'adverts' | 'wallet' | 'shorts' | 'new-stay' | 'insights'>('listings');
+  const [activeTab, setActiveTab] = useState<'listings' | 'drafts' | 'reservations' | 'messages' | 'promotions' | 'adverts' | 'wallet' | 'shorts' | 'new-stay' | 'insights'>(initialTab || 'listings');
+
+  useEffect(() => {
+    if (initialTab) setActiveTab(initialTab);
+  }, [initialTab]);
 
   // Host Incomplete Listing Drafts (Electricity Blackout / Interrupt Recovery)
   const [stayDrafts, setStayDrafts] = useState<Stay[]>([]);
@@ -2193,6 +2207,23 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         </button>
 
         <button
+          onClick={() => setActiveTab('messages')}
+          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 ${
+            activeTab === 'messages'
+              ? 'bg-[#e4002b] text-white shadow-sm'
+              : 'text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800'
+          }`}
+        >
+          <MessageSquare className="w-4 h-4" />
+          <span>Messages &amp; Offers ({threads.length})</span>
+          {threads.some(t => t.unreadHost || t.negotiation?.state === 'OFFERED') && (
+            <span className="bg-amber-400 text-stone-950 text-[10px] font-black px-1.5 py-0.2 rounded-full">
+              {threads.filter(t => t.unreadHost || t.negotiation?.state === 'OFFERED').length}
+            </span>
+          )}
+        </button>
+
+        <button
           onClick={() => setActiveTab('promotions')}
           className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 ${
             activeTab === 'promotions'
@@ -3112,7 +3143,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         Property: <span className="font-bold">{s?.title || req.stayId}</span>
                       </div>
                       <div className="text-xs text-stone-500 mt-0.5">
-                        Dates: {req.checkIn} → {req.checkOut} · {req.guests} guests · Total: <span className="font-bold text-stone-800 dark:text-stone-100">{formatMoney(req.total)}</span>
+                        Dates: {req.checkIn} → {req.checkOut} ({req.nights || Math.max(1, diffCalendarDays(req.checkIn, req.checkOut))} nights) · {req.guests} guests · Total:{' '}
+                        <span className="font-bold text-stone-800 dark:text-stone-100">{formatMoney(req.total)}</span>
                       </div>
                     </div>
 
@@ -3138,6 +3170,118 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               })
             )}
           </div>
+        </div>
+      )}
+
+      {/* TAB: HOST MESSAGES & NEGOTIATIONS */}
+      {activeTab === 'messages' && (
+        <div className="space-y-4">
+          {threads.length === 0 ? (
+            <div className="p-12 text-center bg-white dark:bg-[#15171e] rounded-3xl border border-dashed border-stone-200 dark:border-stone-800">
+              <MessageSquare className="w-10 h-10 text-stone-400 mx-auto mb-3" />
+              <h3 className="text-base font-bold text-stone-800 dark:text-stone-200">
+                No guest messages or price offers yet
+              </h3>
+              <p className="text-xs text-stone-500 mt-1 max-w-sm mx-auto">
+                When guests send messages or submit nightly price offers on your listings, their threads will appear here for instant review.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {[...threads]
+                .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+                .map(t => {
+                  const s = myStays.find(item => item.id === t.stayId);
+                  const lastMsg = t.messages[t.messages.length - 1];
+                  const neg = t.negotiation;
+                  const negState = neg?.state;
+                  const threadNights =
+                    neg?.nights ||
+                    (t.checkIn && t.checkOut ? Math.max(1, diffCalendarDays(t.checkIn, t.checkOut)) : null);
+
+                  return (
+                    <div
+                      key={t.id}
+                      onClick={() => onOpenChatThread?.(t)}
+                      className="p-4 bg-white dark:bg-[#15171e] rounded-2xl border border-stone-200 dark:border-stone-800 hover:border-[#ff2e93]/50 shadow-sm transition-all cursor-pointer flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {t.unreadHost && (
+                            <span className="w-2 h-2 rounded-full bg-[#ff2e93] animate-pulse shrink-0" />
+                          )}
+                          <h4 className="text-sm font-bold text-stone-900 dark:text-white">
+                            {s ? s.title : `Stay ${t.stayId}`}
+                          </h4>
+                          <span className="text-[11px] text-stone-500">
+                            Guest: <strong className="text-stone-800 dark:text-stone-200">{t.guestName || t.guestEmail.split('@')[0]}</strong> ({t.guestEmail})
+                          </span>
+                          {negState === 'OFFERED' && (
+                            <span className="text-[10px] font-bold bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 px-2 py-0.5 rounded-full flex items-center gap-1">
+                              <BadgeDollarSign className="w-3 h-3" />
+                              Offer: KES {(neg?.currentOfferPerNight || 0).toLocaleString()} / night
+                            </span>
+                          )}
+                          {negState === 'COUNTERED' && (
+                            <span className="text-[10px] font-bold bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 rounded-full">
+                              Proposed: KES {(neg?.currentOfferPerNight || 0).toLocaleString()} / night
+                            </span>
+                          )}
+                          {negState === 'ACCEPTED' && (
+                            <span className="text-[10px] font-bold bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full">
+                              Approved: KES {(neg?.agreedPricePerNight || 0).toLocaleString()} / night
+                            </span>
+                          )}
+                          {negState === 'DECLINED' && (
+                            <span className="text-[10px] font-bold bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 px-2 py-0.5 rounded-full">
+                              Declined
+                            </span>
+                          )}
+                          {negState === 'EXPIRED' && (
+                            <span className="text-[10px] font-bold bg-stone-200 dark:bg-stone-800 text-stone-600 dark:text-stone-300 px-2 py-0.5 rounded-full">
+                              Expired
+                            </span>
+                          )}
+                        </div>
+
+                        {t.checkIn && t.checkOut && (
+                          <div className="text-[11px] text-stone-500">
+                            Requested dates: {t.checkIn} → {t.checkOut}
+                            {threadNights ? ` (${threadNights} ${threadNights === 1 ? 'night' : 'nights'})` : ''}
+                          </div>
+                        )}
+
+                        <div className="text-xs text-stone-500 dark:text-stone-400 line-clamp-1">
+                          {lastMsg ? (
+                            lastMsg.type === 'offer' || lastMsg.type === 'counter' ? (
+                              <span className="font-semibold text-[#ff2e93]">
+                                {lastMsg.type === 'counter' ? 'Your Counter-offer:' : 'Guest Offer:'} KES {lastMsg.amount?.toLocaleString()} / night ({lastMsg.status})
+                              </span>
+                            ) : (
+                              <span>
+                                {lastMsg.from === 'host' ? 'You: ' : `${t.guestName || t.guestEmail.split('@')[0]}: `}
+                                {lastMsg.text}
+                              </span>
+                            )
+                          ) : (
+                            'No messages yet.'
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          className="px-3.5 py-1.5 bg-[#e4002b] text-white rounded-full text-xs font-bold hover:bg-[#c90026] transition-colors cursor-pointer"
+                        >
+                          Open Chat &amp; Negotiate
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+          )}
         </div>
       )}
 

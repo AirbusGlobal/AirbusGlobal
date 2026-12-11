@@ -4,6 +4,7 @@ import { StayCard } from './StayCard';
 import { StayMap } from './StayMap';
 import { InfiniteFeed } from './shared/InfiniteFeed';
 import { api } from '../api';
+import { getListingDisplayPricing } from '../shared/pricingEngine';
 import {
   SlidersHorizontal,
   Zap,
@@ -33,10 +34,14 @@ interface HomeFeedProps {
   onChatHost: (stayId: string) => void;
   onNegotiate: (stayId: string) => void;
   onAdvertiseStay?: (stay: Stay) => void;
+  onUpdateStay?: (stayId: string, patch: Partial<Stay>) => void;
   onNavigateCollection?: (slug: string) => void;
   currency: Currency;
   searchQuery: string;
   guestCount: number;
+  checkIn?: string;
+  checkOut?: string;
+  onDatesChange?: (checkIn: string, checkOut: string) => void;
   hasMore?: boolean;
   loadingMore?: boolean;
   onLoadMore?: () => void;
@@ -72,10 +77,14 @@ export const HomeFeed: React.FC<HomeFeedProps> = ({
   onChatHost,
   onNegotiate,
   onAdvertiseStay,
+  onUpdateStay,
   onNavigateCollection,
   currency,
   searchQuery,
   guestCount,
+  checkIn: controlledCheckIn,
+  checkOut: controlledCheckOut,
+  onDatesChange,
   hasMore,
   loadingMore,
   onLoadMore,
@@ -178,8 +187,20 @@ export const HomeFeed: React.FC<HomeFeedProps> = ({
   const [minPrice, setMinPrice] = useState<number>(0);
   const [maxPrice, setMaxPrice] = useState<number>(0);
   const [entireHomeOnly, setEntireHomeOnly] = useState<boolean>(false);
-  const [checkIn, setCheckIn] = useState<string>('');
-  const [checkOut, setCheckOut] = useState<string>('');
+  const [localCheckIn, setLocalCheckIn] = useState<string>(controlledCheckIn || '');
+  const [localCheckOut, setLocalCheckOut] = useState<string>(controlledCheckOut || '');
+  const checkIn = controlledCheckIn !== undefined ? controlledCheckIn : localCheckIn;
+  const checkOut = controlledCheckOut !== undefined ? controlledCheckOut : localCheckOut;
+
+  const updateCheckIn = (val: string) => {
+    setLocalCheckIn(val);
+    onDatesChange?.(val, checkOut);
+  };
+  const updateCheckOut = (val: string) => {
+    setLocalCheckOut(val);
+    onDatesChange?.(checkIn, val);
+  };
+
   const [sortBy, setSortBy] = useState<string>('new');
   const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
   const [selectedAmenities, setSelectedAmenities] = useState<string[]>([]);
@@ -187,13 +208,13 @@ export const HomeFeed: React.FC<HomeFeedProps> = ({
   const [superhostOnly, setSuperhostOnly] = useState<boolean>(false);
   const [minBeds, setMinBeds] = useState<number>(0);
 
-  // Dynamic price bounds in dataset
+  // Dynamic price bounds in dataset using effective final display price
   const absoluteMinPrice = useMemo(() => {
-    return stays.length > 0 ? Math.min(...stays.map(s => s.price)) : 1000;
+    return stays.length > 0 ? Math.min(...stays.map(s => getListingDisplayPricing(s).finalPricePerNight)) : 1000;
   }, [stays]);
 
   const absoluteMaxPrice = useMemo(() => {
-    return stays.length > 0 ? Math.max(...stays.map(s => s.price), 30000) : 35000;
+    return stays.length > 0 ? Math.max(...stays.map(s => getListingDisplayPricing(s).finalPricePerNight), 30000) : 35000;
   }, [stays]);
 
   // Types list
@@ -219,8 +240,9 @@ export const HomeFeed: React.FC<HomeFeedProps> = ({
     setMinPrice(0);
     setMaxPrice(0);
     setEntireHomeOnly(false);
-    setCheckIn('');
-    setCheckOut('');
+    setLocalCheckIn('');
+    setLocalCheckOut('');
+    onDatesChange?.('', '');
     setSelectedTypes([]);
     setSelectedAmenities([]);
     setInstantBookOnly(false);
@@ -269,11 +291,12 @@ export const HomeFeed: React.FC<HomeFeedProps> = ({
         return false;
       }
 
-      // Min & Max Price
-      if (minPrice > 0 && s.price < minPrice) {
+      // Min & Max Price using effective display price
+      const effectiveNightlyPrice = getListingDisplayPricing(s).finalPricePerNight;
+      if (minPrice > 0 && effectiveNightlyPrice < minPrice) {
         return false;
       }
-      if (maxPrice > 0 && s.price > maxPrice) {
+      if (maxPrice > 0 && effectiveNightlyPrice > maxPrice) {
         return false;
       }
 
@@ -326,8 +349,8 @@ export const HomeFeed: React.FC<HomeFeedProps> = ({
 
     // Sorting
     list = [...list].sort((a, b) => {
-      if (sortBy === 'price') return a.price - b.price;
-      if (sortBy === 'priceD') return b.price - a.price;
+      if (sortBy === 'price') return getListingDisplayPricing(a).finalPricePerNight - getListingDisplayPricing(b).finalPricePerNight;
+      if (sortBy === 'priceD') return getListingDisplayPricing(b).finalPricePerNight - getListingDisplayPricing(a).finalPricePerNight;
       if (sortBy === 'rating') return b.rating - a.rating;
       if (sortBy === 'new') {
         const boostA = isBoostActive(a) ? 1 : 0;
@@ -453,7 +476,7 @@ export const HomeFeed: React.FC<HomeFeedProps> = ({
             <input
               type="date"
               value={checkIn}
-              onChange={e => setCheckIn(e.target.value)}
+              onChange={e => updateCheckIn(e.target.value)}
               className="px-2 py-1 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg text-xs outline-none"
               title="Check in"
             />
@@ -461,7 +484,7 @@ export const HomeFeed: React.FC<HomeFeedProps> = ({
             <input
               type="date"
               value={checkOut}
-              onChange={e => setCheckOut(e.target.value)}
+              onChange={e => updateCheckOut(e.target.value)}
               className="px-2 py-1 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg text-xs outline-none"
               title="Check out"
             />
@@ -604,6 +627,7 @@ export const HomeFeed: React.FC<HomeFeedProps> = ({
                         onChatHost={onChatHost}
                         onNegotiate={onNegotiate}
                         onAdvertiseStay={onAdvertiseStay}
+                        onUpdateStay={onUpdateStay}
                         onHover={id => setHoveredStayId(id)}
                         currency={currency}
                       />

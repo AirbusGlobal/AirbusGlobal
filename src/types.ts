@@ -429,11 +429,35 @@ export interface Booking {
   guestName: string;
   checkIn: string;
   checkOut: string;
+  nights?: number;
   guests: number;
   total: number;
   subtotal: number;
   cleaningFee: number;
   serviceFee: number;
+  nightlyRate?: number;
+  quoteId?: string;
+  negotiationId?: string;
+  priceSnapshot?: {
+    basePricePerNight: number;
+    finalPricePerNight: number;
+    nights: number;
+    subtotal: number;
+    cleaningFee: number;
+    instalmentSurcharge: number;
+    total: number;
+    quoteSource: 'NEGOTIATED' | 'PROMO' | 'LISTED';
+    appliedDiscounts: Array<{
+      kind: 'negotiated' | 'black_friday' | 'escape';
+      label: string;
+      percent: number;
+      amountSavedPerNight: number;
+    }>;
+    capturedAt: number;
+  };
+  auditFlag?: string;
+  auditFlagNote?: string;
+  auditedAt?: number;
   currency: string;
   status: 'requested' | 'confirmed' | 'cancelled' | 'declined';
   note?: string;
@@ -463,13 +487,93 @@ export interface Review {
   createdAt: number;
 }
 
+export type NegotiationState =
+  | 'OFFERED'
+  | 'ACCEPTED'
+  | 'DECLINED'
+  | 'COUNTERED'
+  | 'EXPIRED'
+  | 'WITHDRAWN';
+
+export interface NegotiationStep {
+  id?: string;
+  actor: 'guest' | 'host' | 'system' | 'admin';
+  action: NegotiationState | 'OFFER' | 'COUNTER' | 'ACCEPT' | 'DECLINE' | 'WITHDRAW' | 'EXPIRE';
+  pricePerNight: number;
+  note?: string;
+  createdAt: number;
+}
+
+export interface NegotiationRecord {
+  id: string;
+  threadId: string;
+  listingId: string;
+  guestEmail: string;
+  hostEmail: string;
+  checkIn?: string;
+  checkOut?: string;
+  nights: number;
+  listedPricePerNight: number;
+  offeredPricePerNight?: number;
+  currentPricePerNight?: number;
+  currentOfferPerNight: number;
+  agreedPricePerNight?: number;
+  agreedTotal?: number;
+  proposedBy?: 'guest' | 'host';
+  pendingFrom?: 'guest' | 'host';
+  state: NegotiationState;
+  status?: NegotiationState;
+  expiresAt: number;
+  history: NegotiationStep[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface StoredQuoteRecord {
+  quoteId: string;
+  listingId: string;
+  guestEmail?: string;
+  checkIn: string;
+  checkOut: string;
+  guests: number;
+  paymentType: 'full' | 'instalments';
+  instalmentCount?: number;
+  basePricePerNight: number;
+  finalPricePerNight: number;
+  nights: number;
+  subtotal: number;
+  cleaningFee: number;
+  serviceFee: number;
+  baseTotal: number;
+  instalmentSurcharge: number;
+  total: number;
+  currency: string;
+  quoteSource: 'NEGOTIATED' | 'PROMO' | 'LISTED';
+  negotiationId?: string;
+  appliedDiscounts: Array<{
+    kind: 'negotiated' | 'black_friday' | 'escape';
+    label: string;
+    percent: number;
+    amountSavedPerNight: number;
+  }>;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface ChatMessage {
   id: string;
   from: 'guest' | 'host' | 'system';
-  type: 'text' | 'offer' | 'counter' | 'accept' | 'decline';
+  type: 'text' | 'offer' | 'counter' | 'accept' | 'decline' | 'withdraw' | 'expire';
   text?: string;
   amount?: number;
-  status?: 'pending' | 'countered' | 'accepted' | 'declined';
+  status?: 'pending' | 'countered' | 'accepted' | 'declined' | 'expired' | 'withdrawn';
+  checkIn?: string;
+  checkOut?: string;
+  nights?: number;
+  expiresAt?: number;
+  requestId?: string;
+  idempotencyKey?: string;
+  clientStatus?: 'sending' | 'sent' | 'failed';
   createdAt: number;
 }
 
@@ -477,8 +581,13 @@ export interface ChatThread {
   id: string;
   stayId: string;
   guestEmail: string;
+  guestName?: string;
   hostEmail: string;
+  checkIn?: string;
+  checkOut?: string;
+  nights?: number;
   messages: ChatMessage[];
+  negotiation?: NegotiationRecord | null;
   unreadGuest: boolean;
   unreadHost: boolean;
   updatedAt: number;
@@ -797,7 +906,7 @@ export interface NotificationItem {
   message: string;
   read: boolean;
   link?: string;
-  type?: 'booking' | 'payment' | 'subscription' | 'offer' | 'ai' | 'system';
+  type?: 'booking' | 'payment' | 'subscription' | 'offer' | 'chat' | 'ai' | 'system';
   createdAt: number;
 }
 

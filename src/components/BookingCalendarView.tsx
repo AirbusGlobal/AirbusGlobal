@@ -13,6 +13,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { Booking, Stay, Currency, CURRENCY_RATES } from '../types';
+import { diffCalendarDays } from '../shared/pricingEngine';
 
 interface BookingCalendarViewProps {
   bookings: Booking[];
@@ -291,7 +292,9 @@ export const BookingCalendarView: React.FC<BookingCalendarViewProps> = ({
 
                   <div className="pt-2 border-t border-stone-100 dark:border-stone-800 flex items-center justify-between text-xs">
                     <div className="text-[11px] text-stone-600 dark:text-stone-400">
-                      <span>{b.checkIn} → {b.checkOut}</span>
+                      <span>
+                        {b.checkIn} → {b.checkOut} ({b.nights || Math.max(1, diffCalendarDays(b.checkIn, b.checkOut))} nights)
+                      </span>
                       <span className="mx-1">·</span>
                       <strong className="text-stone-900 dark:text-white">{formatMoney(b.total)}</strong>
                     </div>
@@ -374,7 +377,7 @@ export const BookingCalendarView: React.FC<BookingCalendarViewProps> = ({
                           {countdownLabel}
                         </span>
                         <span className="text-xs font-bold text-stone-500">
-                          {b.checkIn} → {b.checkOut}
+                          {b.checkIn} → {b.checkOut} ({b.nights || Math.max(1, diffCalendarDays(b.checkIn, b.checkOut))} nights)
                         </span>
                         <span className="text-xs font-mono text-stone-400">Ref: {b.reference}</span>
                       </div>

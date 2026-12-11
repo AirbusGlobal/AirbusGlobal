@@ -3,7 +3,9 @@ import {
   Stay,
   StayTranslationFields,
   Booking,
+  ChatMessage,
   ChatThread,
+  NegotiationRecord,
   Review,
   HostPlanStatus,
   PaymentRecord,
@@ -53,6 +55,7 @@ import {
   AuthConsistencyReport,
   ListingVisibilityGuardReport,
 } from './types';
+import type { PriceQuote } from './shared/pricingEngine';
 import { isAdminRoute } from './config/adminRoute';
 
 type PortalSlot = 'guest' | 'owner' | 'admin';
@@ -440,8 +443,9 @@ export const api = {
         headers,
       });
     } catch (err: any) {
-      // Never fake auth/session/wallet success on transient network loss
-      if (isCriticalEndpoint) {
+      const isMutation = Boolean(fetchOptions.method && fetchOptions.method.toUpperCase() !== 'GET');
+      // Never fake auth/session/wallet/mutation success on transient network loss
+      if (isCriticalEndpoint || isMutation || endpoint.startsWith('/api/threads')) {
         const netErr: any = new Error('Network connection interrupted. Please try again.');
         netErr.status = 0;
         netErr.isNetworkError = true;
@@ -498,7 +502,10 @@ export const api = {
       }
       const apiErr: any = new Error(data.error || `HTTP error ${res.status}`);
       apiErr.status = res.status;
+      apiErr.data = data;
       if (data.code) apiErr.code = data.code;
+      if (data.updatedQuote) apiErr.updatedQuote = data.updatedQuote;
+      if (data.previousTotal !== undefined) apiErr.previousTotal = data.previousTotal;
       if (data.failedAttempts !== undefined) apiErr.failedAttempts = data.failedAttempts;
       if (data.showRecovery !== undefined) apiErr.showRecovery = data.showRecovery;
       if (data.requireReset !== undefined) apiErr.requireReset = data.requireReset;
@@ -1118,7 +1125,9 @@ export const api = {
   },
 
   async toggleLikeStay(id: string): Promise<{ likesCount: number; isLiked: boolean; liked: boolean }> {
-    const res = await this.request<{ likesCount: number; isLiked: boolean }>(`/api/stays/${id}/like`, { method: 'POST' });
+    const res = await this.request<{ likesCount: number; isLiked: boolean }>(`/api/listings/${encodeURIComponent(id)}/like`, {
+      method: 'POST',
+    });
     return { ...res, liked: res.isLiked };
   },
 
@@ -1195,7 +1204,20 @@ export const api = {
     });
   },
 
-  // Bookings
+  // Quotes & Bookings
+  async calculateQuote(params: {
+    stayId: string;
+    checkIn?: string;
+    checkOut?: string;
+    paymentType?: 'full' | 'instalments';
+    instalmentCount?: number;
+  }): Promise<{ quote: PriceQuote }> {
+    return this.request<{ quote: PriceQuote }>('/api/quotes', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
   async getBookings(slot?: PortalSlot): Promise<{ bookings: Booking[] }> {
     return this.request<{ bookings: Booking[] }>('/api/bookings', { portalSlot: slot });
   },
@@ -1218,9 +1240,11 @@ export const api = {
     guests: number;
     note?: string;
     selectedGifts?: string[];
+    quoteId?: string;
+    expectedTotal?: number;
     [key: string]: any;
-  }): Promise<{ booking: Booking }> {
-    return this.request<{ booking: Booking }>('/api/bookings', {
+  }): Promise<{ booking: Booking; quote?: PriceQuote }> {
+    return this.request<{ booking: Booking; quote?: PriceQuote }>('/api/bookings', {
       method: 'POST',
       body: JSON.stringify(bookingData),
     });
@@ -1238,24 +1262,73 @@ export const api = {
     return this.request<{ threads: ChatThread[] }>('/api/threads', { portalSlot: slot });
   },
 
-  async getThread(id: string): Promise<{ thread: ChatThread }> {
-    return this.request<{ thread: ChatThread }>(`/api/threads/${id}`);
+  async getMissedChatEvents(
+    sinceTs: number
+  ): Promise<{
+    events: Array<{
+      id: string;
+      kind: 'chat_message' | 'thread_update';
+      thread: ChatThread;
+      message?: ChatMessage;
+      negotiation?: NegotiationRecord;
+      ts: number;
+    }>;
+  }> {
+    return this.request(`/api/threads/missed?since=${encodeURIComponent(String(sinceTs || 0))}`);
+  },
+
+  async getThread(id: string, guestEmail?: string): Promise<{ thread: ChatThread }> {
+    const qs = guestEmail ? `?guestEmail=${encodeURIComponent(guestEmail)}` : '';
+    return this.request<{ thread: ChatThread }>(`/api/threads/${encodeURIComponent(id)}${qs}`);
+  },
+
+  async markThreadRead(id: string): Promise<{ thread: ChatThread }> {
+    return this.request<{ thread: ChatThread }>(`/api/threads/${encodeURIComponent(id)}/read`, {
+      method: 'POST',
+    });
   },
 
   async sendMessage(
     id: string,
-    message: { type: 'text' | 'offer' | 'counter'; text?: string; amount?: number }
-  ): Promise<{ thread: ChatThread }> {
-    return this.request<{ thread: ChatThread }>(`/api/threads/${id}/message`, {
-      method: 'POST',
-      body: JSON.stringify(message),
-    });
+    message: {
+      type: 'text' | 'offer' | 'counter';
+      text?: string;
+      amount?: number;
+      checkIn?: string;
+      checkOut?: string;
+      guestEmail?: string;
+      idempotencyKey?: string;
+    }
+  ): Promise<{ thread: ChatThread; message?: ChatMessage; negotiation?: NegotiationRecord }> {
+    return this.request<{ thread: ChatThread; message?: ChatMessage; negotiation?: NegotiationRecord }>(
+      `/api/threads/${encodeURIComponent(id)}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify(message),
+      }
+    );
   },
 
-  async replyOffer(id: string, action: 'accept' | 'decline'): Promise<{ thread: ChatThread }> {
-    return this.request<{ thread: ChatThread }>(`/api/threads/${id}/reply`, {
+  async replyOffer(
+    id: string,
+    action: 'accept' | 'decline' | 'withdraw' | 'counter',
+    opts?: {
+      counterAmount?: number;
+      note?: string;
+      checkIn?: string;
+      checkOut?: string;
+      negotiationId?: string;
+      idempotencyKey?: string;
+    }
+  ): Promise<{
+    thread: ChatThread;
+    message?: ChatMessage;
+    negotiation?: NegotiationRecord;
+    quote?: PriceQuote;
+  }> {
+    return this.request(`/api/threads/${encodeURIComponent(id)}/reply`, {
       method: 'POST',
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, ...(opts || {}) }),
     });
   },
 

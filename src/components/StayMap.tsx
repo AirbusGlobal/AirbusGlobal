@@ -17,6 +17,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
+import { getListingDisplayPricing } from '../shared/pricingEngine';
 
 interface StayMapProps {
   stays: Stay[];
@@ -268,7 +269,8 @@ export const StayMap: React.FC<StayMapProps> = ({
 
     stays.forEach(stay => {
       const isHovered = hoveredStayId === stay.id;
-      const priceText = formatMoney(stay.price);
+      const displayPrice = getListingDisplayPricing(stay).finalPricePerNight;
+      const priceText = formatMoney(displayPrice);
 
       const html = `
         <div class="airbus-map-pin ${isHovered ? 'active' : ''}" style="
@@ -602,8 +604,11 @@ export const StayMap: React.FC<StayMapProps> = ({
             </div>
             <div className="flex items-center justify-between mt-1">
               <span className="text-xs font-black text-stone-900 dark:text-white">
-                {currency} {activePopupStay.price.toLocaleString()}
-                <span className="text-[10px] font-normal text-stone-400">/night</span>
+                {currency}{' '}
+                {Math.round(
+                  getListingDisplayPricing(activePopupStay).finalPricePerNight * (CURRENCY_RATES[currency] || 1)
+                ).toLocaleString()}
+                <span className="text-[10px] font-normal text-stone-400"> / night</span>
               </span>
               <button
                 onClick={() => onSelectStay(activePopupStay.id)}

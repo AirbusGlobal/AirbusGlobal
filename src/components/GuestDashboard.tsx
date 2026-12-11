@@ -37,6 +37,7 @@ import { StayCard } from './StayCard';
 import { BookingCalendarView } from './BookingCalendarView';
 import { api } from '../api';
 import { LedgerEntry } from '../types';
+import { diffCalendarDays, calculateQuote } from '../shared/pricingEngine';
 
 interface GuestDashboardProps {
   user: User;
@@ -52,8 +53,10 @@ interface GuestDashboardProps {
   onCheckAvailability: (stayId: string) => void;
   onBookNow: (stayId: string) => void;
   onChatHost: (stayId: string) => void;
+  onOpenChatThread?: (thread: ChatThread) => void;
   onNegotiate: (stayId: string) => void;
   onAdvertiseStay?: (stay: Stay) => void;
+  onUpdateStay?: (stayId: string, updates: Partial<Stay>) => void;
   onCancelBooking: (bookingId: string) => Promise<void>;
   onUpdateProfile: (data: any) => Promise<void>;
   currency: Currency;
@@ -77,8 +80,10 @@ export const GuestDashboard: React.FC<GuestDashboardProps> = ({
   onCheckAvailability,
   onBookNow,
   onChatHost,
+  onOpenChatThread,
   onNegotiate,
   onAdvertiseStay,
+  onUpdateStay,
   onCancelBooking,
   onUpdateProfile,
   currency,
@@ -1030,7 +1035,10 @@ export const GuestDashboard: React.FC<GuestDashboardProps> = ({
                       <div className="mt-2.5 p-2.5 bg-stone-50 dark:bg-stone-900/60 rounded-xl text-xs space-y-1">
                         <div className="flex justify-between text-stone-700 dark:text-stone-300 font-medium">
                           <span>Dates:</span>
-                          <span>{b.checkIn} → {b.checkOut}</span>
+                          <span>
+                            {b.checkIn} → {b.checkOut} ({b.nights || Math.max(1, diffCalendarDays(b.checkIn, b.checkOut))}{' '}
+                            {(b.nights || Math.max(1, diffCalendarDays(b.checkIn, b.checkOut))) === 1 ? 'night' : 'nights'})
+                          </span>
                         </div>
                         <div className="flex justify-between text-stone-500">
                           <span>Guests:</span>
@@ -1111,6 +1119,7 @@ export const GuestDashboard: React.FC<GuestDashboardProps> = ({
                   onChatHost={onChatHost}
                   onNegotiate={onNegotiate}
                   onAdvertiseStay={onAdvertiseStay}
+                  onUpdateStay={onUpdateStay}
                   onHover={() => {}}
                   currency={currency}
                 />
@@ -1136,36 +1145,77 @@ export const GuestDashboard: React.FC<GuestDashboardProps> = ({
               {threads.map(t => {
                 const s = stayMap.get(t.stayId);
                 const lastMsg = t.messages[t.messages.length - 1];
-                const hasPendingOffer = t.messages.some(
-                  m => (m.type === 'offer' || m.type === 'counter') && m.status === 'pending'
-                );
+                const neg = t.negotiation;
+                const negState = neg?.state;
+                const isPendingOffer =
+                  negState === 'OFFERED' ||
+                  negState === 'COUNTERED' ||
+                  (!negState && t.messages.some(m => (m.type === 'offer' || m.type === 'counter') && m.status === 'pending'));
+
+                let negSummary: string | null = null;
+                if (negState === 'ACCEPTED' && neg?.agreedPricePerNight && s) {
+                  const nights =
+                    neg.nights ||
+                    (t.checkIn && t.checkOut ? Math.max(1, diffCalendarDays(t.checkIn, t.checkOut)) : Math.max(1, s.minNights || 1));
+                  const q = calculateQuote({
+                    stay: s,
+                    checkIn: t.checkIn,
+                    checkOut: t.checkOut,
+                    nightsOverride: nights,
+                    activeNegotiation: neg,
+                  });
+                  negSummary = `Host approved your price of KES ${neg.agreedPricePerNight.toLocaleString()} / night. Your new total for ${nights} ${nights === 1 ? 'night' : 'nights'} is KES ${q.total.toLocaleString()}.`;
+                } else if (negState === 'DECLINED') {
+                  negSummary = 'Host declined your offer.';
+                } else if (negState === 'COUNTERED' && neg?.currentOfferPerNight) {
+                  negSummary = `Host proposed KES ${neg.currentOfferPerNight.toLocaleString()} / night.`;
+                } else if (negState === 'EXPIRED') {
+                  negSummary = 'Negotiation offer expired — listing reverted to normal price.';
+                }
 
                 return (
                   <div
                     key={t.id}
-                    onClick={() => onChatHost(t.stayId)}
+                    onClick={() => (onOpenChatThread ? onOpenChatThread(t) : onChatHost(t.stayId))}
                     className="p-4 bg-white dark:bg-[#15171e] rounded-2xl border border-stone-200 dark:border-stone-800 hover:border-[#ff2e93]/50 shadow-sm transition-all cursor-pointer flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3"
                   >
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         {t.unreadGuest && (
                           <span className="w-2 h-2 rounded-full bg-[#ff2e93] animate-pulse" />
                         )}
                         <h4 className="text-sm font-bold text-stone-900 dark:text-white">
                           {s ? s.title : `Stay ${t.stayId}`}
                         </h4>
-                        {hasPendingOffer && (
+                        {negState === 'ACCEPTED' && (
+                          <span className="text-[10px] font-bold bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full">
+                            Approved
+                          </span>
+                        )}
+                        {negState === 'DECLINED' && (
+                          <span className="text-[10px] font-bold bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 px-2 py-0.5 rounded-full">
+                            Declined
+                          </span>
+                        )}
+                        {negState === 'COUNTERED' && (
+                          <span className="text-[10px] font-bold bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 rounded-full">
+                            Counter-Offer
+                          </span>
+                        )}
+                        {isPendingOffer && negState !== 'COUNTERED' && (
                           <span className="text-[10px] font-bold bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 px-2 py-0.5 rounded-full">
                             Pending Offer
                           </span>
                         )}
                       </div>
 
-                      <div className="text-xs text-stone-500 dark:text-stone-400 mt-1 line-clamp-1">
-                        {lastMsg ? (
+                      <div className="text-xs text-stone-500 dark:text-stone-400 mt-1 line-clamp-2">
+                        {negSummary ? (
+                          <span className="font-semibold text-stone-800 dark:text-stone-200">{negSummary}</span>
+                        ) : lastMsg ? (
                           lastMsg.type === 'offer' || lastMsg.type === 'counter' ? (
                             <span className="font-semibold text-[#ff2e93]">
-                              {lastMsg.type === 'counter' ? 'Counter-offer:' : 'Offer:'} {s?.currency || 'KES'} {lastMsg.amount?.toLocaleString()} ({lastMsg.status})
+                              {lastMsg.type === 'counter' ? 'Counter-offer:' : 'Offer:'} KES {lastMsg.amount?.toLocaleString()} / night ({lastMsg.status})
                             </span>
                           ) : (
                             <span>{lastMsg.from === 'host' ? 'Host: ' : 'You: '} {lastMsg.text}</span>
@@ -1177,7 +1227,7 @@ export const GuestDashboard: React.FC<GuestDashboardProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                      <button className="px-3.5 py-1.5 bg-[#e4002b] text-white rounded-full text-xs font-bold hover:bg-[#c90026] transition-colors">
+                      <button className="px-3.5 py-1.5 bg-[#e4002b] text-white rounded-full text-xs font-bold hover:bg-[#c90026] transition-colors cursor-pointer">
                         Open Chat
                       </button>
                     </div>
@@ -1209,6 +1259,7 @@ export const GuestDashboard: React.FC<GuestDashboardProps> = ({
                 onChatHost={onChatHost}
                 onNegotiate={onNegotiate}
                 onAdvertiseStay={onAdvertiseStay}
+                onUpdateStay={onUpdateStay}
                 onHover={() => {}}
                 currency={currency}
               />

@@ -2,6 +2,7 @@ import React from 'react';
 import { motion } from 'framer-motion';
 import { Booking, ChatThread } from '../types';
 import { Check, CheckCircle2, Clock, MessageSquare, Sparkles, XCircle } from 'lucide-react';
+import { diffCalendarDays } from '../shared/pricingEngine';
 
 export type BookingWorkflowStage = 'requested' | 'negotiating' | 'confirmed' | 'completed';
 export type BookingTerminalOutcome = 'declined' | 'cancelled' | null;
@@ -29,32 +30,51 @@ export function deriveBookingProgress(
 ): BookingProgressState {
   const todayStr = new Date().toISOString().slice(0, 10);
   const messages = thread?.messages || [];
+  const neg = thread?.negotiation;
+
+  const computedNights =
+    booking?.nights ||
+    diffCalendarDays(booking?.checkIn, booking?.checkOut) ||
+    neg?.nights ||
+    diffCalendarDays(neg?.checkIn || thread?.checkIn, neg?.checkOut || thread?.checkOut) ||
+    1;
 
   let threadOutcome: 'accepted' | 'declined' | 'pending' | null = null;
   let pendingOfferAmount: number | undefined;
 
-  for (const m of messages) {
-    if (m.type === 'offer' || m.type === 'counter') {
-      if (m.status === 'accepted') {
+  if (neg) {
+    if (neg.state === 'ACCEPTED') {
+      threadOutcome = 'accepted';
+    } else if (neg.state === 'DECLINED') {
+      threadOutcome = 'declined';
+    } else if (neg.state === 'OFFERED' || neg.state === 'COUNTERED') {
+      threadOutcome = 'pending';
+      pendingOfferAmount = neg.currentOfferPerNight;
+    }
+  } else {
+    for (const m of messages) {
+      if (m.type === 'offer' || m.type === 'counter') {
+        if (m.status === 'accepted') {
+          threadOutcome = 'accepted';
+          pendingOfferAmount = undefined;
+        } else if (m.status === 'declined') {
+          threadOutcome = 'declined';
+          pendingOfferAmount = undefined;
+        } else if (m.status !== 'withdrawn' && m.status !== 'expired') {
+          threadOutcome = 'pending';
+          pendingOfferAmount = m.amount;
+        }
+      } else if (m.type === 'accept') {
         threadOutcome = 'accepted';
         pendingOfferAmount = undefined;
-      } else if (m.status === 'declined') {
+      } else if (m.type === 'decline') {
         threadOutcome = 'declined';
         pendingOfferAmount = undefined;
-      } else {
-        threadOutcome = 'pending';
-        pendingOfferAmount = m.amount;
       }
-    } else if (m.type === 'accept') {
-      threadOutcome = 'accepted';
-      pendingOfferAmount = undefined;
-    } else if (m.type === 'decline') {
-      threadOutcome = 'declined';
-      pendingOfferAmount = undefined;
     }
   }
 
-  const hasMessages = messages.length > 0;
+  const hasMessages = messages.length > 0 || Boolean(neg);
 
   // 1. Completed: confirmed booking whose checkout date is in the past
   if (booking?.status === 'confirmed' && booking.checkOut && booking.checkOut < todayStr) {
@@ -83,37 +103,65 @@ export function deriveBookingProgress(
       stage: 'negotiating',
       stageIndex: 1,
       terminal: 'declined',
-      caption: booking?.status === 'declined' ? 'Booking declined by host' : 'Offer declined',
+      caption: booking?.status === 'declined' ? 'Booking declined by host' : 'Host declined your offer.',
     };
   }
 
   // 4. Confirmed booking or accepted negotiation offer
   if (booking?.status === 'confirmed' || threadOutcome === 'accepted') {
+    let caption = 'Confirmed · Ready for check-in';
+    if (booking?.status !== 'confirmed') {
+      const agreed = neg?.agreedPricePerNight;
+      if (agreed && agreed > 0) {
+        const total = Math.round(agreed * computedNights) + Math.round(agreed * 0.15);
+        caption = `Host approved your price of KES ${agreed.toLocaleString()} / night. Your new total for ${computedNights} ${computedNights === 1 ? 'night' : 'nights'} is KES ${total.toLocaleString()}.`;
+      } else {
+        caption = 'Offer accepted · Ready to confirm stay';
+      }
+    }
     return {
       stage: 'confirmed',
       stageIndex: 2,
       terminal: null,
-      caption:
-        booking?.status === 'confirmed'
-          ? 'Confirmed · Ready for check-in'
-          : 'Offer accepted · Ready to confirm stay',
+      caption,
     };
   }
 
-  // 5. Active negotiation
-  if (hasMessages) {
+  // 5. Expired or withdrawn negotiation
+  if (neg?.state === 'EXPIRED') {
     return {
       stage: 'negotiating',
       stageIndex: 1,
       terminal: null,
-      caption:
-        threadOutcome === 'pending' && pendingOfferAmount
-          ? `Offer KES ${pendingOfferAmount.toLocaleString()}/night open`
-          : 'Negotiating rate & stay details',
+      caption: 'Offer expired · Standard rate restored',
+    };
+  }
+  if (neg?.state === 'WITHDRAWN') {
+    return {
+      stage: 'negotiating',
+      stageIndex: 1,
+      terminal: null,
+      caption: 'Offer withdrawn',
     };
   }
 
-  // 6. Requested (default / awaiting host approval)
+  // 6. Active negotiation
+  if (hasMessages) {
+    let caption = 'Negotiating rate & stay details';
+    if (neg?.state === 'COUNTERED' && neg.currentOfferPerNight) {
+      caption = `Host proposed KES ${neg.currentOfferPerNight.toLocaleString()} / night.`;
+    } else if (threadOutcome === 'pending' && pendingOfferAmount) {
+      caption = `Offer KES ${pendingOfferAmount.toLocaleString()} / night pending`;
+    }
+    return {
+      stage: 'negotiating',
+      stageIndex: 1,
+      terminal: null,
+      caption,
+    };
+  }
+
+  // 7. Requested (default / awaiting host approval)
   if (booking?.status === 'requested') {
     return {
       stage: 'requested',

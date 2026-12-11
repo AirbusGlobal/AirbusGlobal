@@ -110,6 +110,11 @@ export default function App() {
   const [currency, setCurrency] = useState<Currency>('KES');
   const [searchQuery, setSearchQuery] = useState('');
   const [guestCount, setGuestCount] = useState(2);
+  const [searchCheckIn, setSearchCheckIn] = useState('');
+  const [searchCheckOut, setSearchCheckOut] = useState('');
+  const [ownerInitialTab, setOwnerInitialTab] = useState<
+    'listings' | 'drafts' | 'reservations' | 'messages' | 'promotions' | 'adverts' | 'wallet' | 'shorts' | 'new-stay' | 'insights' | undefined
+  >(undefined);
 
   // Core Data
   const [user, setUser] = useState<User | null>(null);
@@ -173,6 +178,8 @@ export default function App() {
   const [returnToShort, setReturnToShort] = useState<{ shortId: string; index: number } | null>(null);
   const [negotiateStayId, setNegotiateStayId] = useState<string | null>(null);
   const [chatStayId, setChatStayId] = useState<string | null>(null);
+  const [chatThreadId, setChatThreadId] = useState<string | null>(null);
+  const pendingAuthReturnStayIdRef = useRef<string | null>(null);
   const [planModalOpen, setPlanModalOpen] = useState(false);
   const [planWalletMode, setPlanWalletMode] = useState(false);
   const [tripFinderOpen, setTripFinderOpen] = useState(false);
@@ -218,6 +225,41 @@ export default function App() {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3000);
   };
+
+  const upsertThread = useCallback((incoming: ChatThread) => {
+    if (!incoming || !incoming.id) return;
+    setThreads(prev => {
+      const idx = prev.findIndex(t => t.id === incoming.id);
+      const mergedMessages = (() => {
+        if (idx < 0) return incoming.messages || [];
+        const existingMsgs = prev[idx].messages || [];
+        const byKey = new Map<string, any>();
+        for (const m of existingMsgs) {
+          byKey.set(m.idempotencyKey ? `k:${m.idempotencyKey}` : `i:${m.id}`, m);
+        }
+        for (const m of incoming.messages || []) {
+          const key = m.idempotencyKey ? `k:${m.idempotencyKey}` : `i:${m.id}`;
+          byKey.set(key, m);
+        }
+        return Array.from(byKey.values()).sort((a, b) => a.timestamp - b.timestamp);
+      })();
+      const mergedThread: ChatThread = {
+        ...incoming,
+        messages: mergedMessages,
+      };
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = mergedThread;
+        return copy;
+      }
+      return [mergedThread, ...prev];
+    });
+  }, []);
+
+  const applyStayPatch = useCallback((stayId: string, updates: Partial<Stay>) => {
+    setStays(prev => prev.map(s => (s.id === stayId ? { ...s, ...updates } : s)));
+    setOwnerStays(prev => prev.map(s => (s.id === stayId ? { ...s, ...updates } : s)));
+  }, []);
 
   const loadUserData = useCallback(async (currentUser: User) => {
     const slot =
@@ -427,19 +469,13 @@ export default function App() {
       es.addEventListener('engagement_update', (e: MessageEvent) => {
         try {
           const payload = JSON.parse(e.data || '{}');
-          if (payload.targetType === 'stay' && payload.targetId) {
-            setStays(prev =>
-              prev.map(s =>
-                s.id === payload.targetId
-                  ? {
-                      ...s,
-                      views: typeof payload.viewsCount === 'number' ? payload.viewsCount : s.views,
-                      likesCount: typeof payload.likesCount === 'number' ? payload.likesCount : s.likesCount,
-                    }
-                  : s
-              )
-            );
-          } else if (payload.targetType === 'host' && (payload.ownerEmail || payload.targetId)) {
+          if ((payload.targetType === 'listing' || payload.targetType === 'stay') && payload.targetId) {
+            const patch: Partial<Stay> = {};
+            if (typeof payload.viewsCount === 'number') patch.views = payload.viewsCount;
+            if (typeof payload.likesCount === 'number') patch.likesCount = payload.likesCount;
+            setStays(prev => prev.map(s => (s.id === payload.targetId ? { ...s, ...patch } : s)));
+            setOwnerStays(prev => prev.map(s => (s.id === payload.targetId ? { ...s, ...patch } : s)));
+          } else if ((payload.targetType === 'host' || payload.targetType === 'owner_follow') && (payload.ownerEmail || payload.targetId)) {
             const ownerTarget = String(payload.ownerEmail || payload.targetId).toLowerCase();
             setStays(prev =>
               prev.map(s =>
@@ -559,6 +595,7 @@ export default function App() {
     } else if (window.location.hash) {
       window.location.hash = '';
     }
+    api.getStays({ limit: 20, sort: 'new' }).then(r => setStays(r.stays || [])).catch(() => {});
     showToast(customReason || 'Signed out successfully.');
   }, [isOnAdminRoute, user]);
 
@@ -772,6 +809,58 @@ export default function App() {
       } catch {}
     };
 
+    let lastChatTs = Date.now();
+    const handleChatEvent = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data || '{}');
+        if (typeof payload.ts === 'number' && payload.ts > lastChatTs) {
+          lastChatTs = payload.ts;
+        }
+        if (payload.thread) {
+          upsertThread(payload.thread);
+        }
+        if (
+          payload.kind === 'chat_message' &&
+          payload.message &&
+          payload.message.senderEmail &&
+          payload.message.senderEmail.toLowerCase() !== user.email.toLowerCase()
+        ) {
+          const senderLabel = payload.message.from === 'host' ? 'Host' : payload.thread?.guestName || 'Guest';
+          if (payload.message.text) {
+            showToast(`New message from ${senderLabel}: ${payload.message.text.slice(0, 60)}`);
+          }
+        }
+        if (api.getToken(slot)) {
+          api
+            .getNotifications(slot)
+            .then(n => {
+              setNotifications(n.notifications);
+              setUnreadNotifsCount(n.unreadCount);
+            })
+            .catch(() => {});
+        }
+      } catch {}
+    };
+
+    const syncMissedChats = () => {
+      if (!api.getToken(slot)) return;
+      api
+        .getMissedChatEvents(lastChatTs)
+        .then(res => {
+          (res?.events || []).forEach(evt => {
+            if (evt.ts > lastChatTs) lastChatTs = evt.ts;
+            if (evt.thread) upsertThread(evt.thread);
+          });
+        })
+        .catch(() => {});
+    };
+
+    const handleVisibilityCatchup = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        syncMissedChats();
+      }
+    };
+
     const handleStreamError = () => {
       if (!api.getToken(slot)) {
         try {
@@ -783,17 +872,29 @@ export default function App() {
     es.addEventListener('wallet_update', handleWalletEvent as EventListener);
     es.addEventListener('payment_update', handlePaymentUpdateEvent as EventListener);
     es.addEventListener('activity_update', handleActivityUpdateEvent as EventListener);
+    es.addEventListener('chat_message', handleChatEvent as EventListener);
+    es.addEventListener('thread_update', handleChatEvent as EventListener);
     es.addEventListener('session_expired', handleSessionExpiredEvent as EventListener);
+    es.addEventListener('open', syncMissedChats);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityCatchup);
+    }
     es.onerror = handleStreamError;
     return () => {
       es.removeEventListener('wallet_update', handleWalletEvent as EventListener);
       es.removeEventListener('payment_update', handlePaymentUpdateEvent as EventListener);
       es.removeEventListener('activity_update', handleActivityUpdateEvent as EventListener);
+      es.removeEventListener('chat_message', handleChatEvent as EventListener);
+      es.removeEventListener('thread_update', handleChatEvent as EventListener);
       es.removeEventListener('session_expired', handleSessionExpiredEvent as EventListener);
+      es.removeEventListener('open', syncMissedChats);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityCatchup);
+      }
       es.onerror = null;
       es.close();
     };
-  }, [user, isOnAdminRoute, idleTimeoutMs, handleLogout]);
+  }, [user, isOnAdminRoute, idleTimeoutMs, handleLogout, upsertThread]);
 
   // Capture ?ref=CODE from URL and track referral click
   useEffect(() => {
@@ -810,14 +911,28 @@ export default function App() {
     }
   }, []);
 
-  // Listen for global login requests from nested cards (StayCard, ShortsView, etc.)
+  // Listen for global login & toast requests from nested cards (StayCard, ShortsView, etc.)
   useEffect(() => {
-    const onRequireAuth = () => {
+    const onRequireAuth = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.returnStayId) {
+        pendingAuthReturnStayIdRef.current = String(detail.returnStayId);
+      }
       setAuthInitialMode('login');
       setAuthModalOpen(true);
     };
+    const onToast = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.message) {
+        showToast(String(detail.message));
+      }
+    };
     window.addEventListener('airbus:require-auth', onRequireAuth);
-    return () => window.removeEventListener('airbus:require-auth', onRequireAuth);
+    window.addEventListener('airbus:toast', onToast);
+    return () => {
+      window.removeEventListener('airbus:require-auth', onRequireAuth);
+      window.removeEventListener('airbus:toast', onToast);
+    };
   }, []);
 
   // URL Hash Routing Sync (Public site only; /#admin is permanently eliminated)
@@ -852,6 +967,7 @@ export default function App() {
         } else if (user.role === 'guest') {
           setCurrentTab('guest');
         } else {
+          setOwnerInitialTab('messages');
           setCurrentTab('owner');
         }
       } else if (hash.startsWith('collection-')) {
@@ -1072,11 +1188,24 @@ export default function App() {
     setIdleWarningOpen(false);
     setUser(loggedInUser);
     showToast(`Welcome back, ${loggedInUser.name}!`);
-    await loadUserData(loggedInUser);
+    await Promise.all([
+      loadUserData(loggedInUser),
+      api.getStays({ limit: 20, sort: 'new' }).then(r => setStays(r.stays || [])).catch(() => {}),
+    ]);
 
     if (isOnAdminRoute) {
+      pendingAuthReturnStayIdRef.current = null;
       return;
     }
+
+    const returnStayId = pendingAuthReturnStayIdRef.current;
+    pendingAuthReturnStayIdRef.current = null;
+    if (returnStayId) {
+      setActiveStayId(returnStayId);
+      window.location.hash = `stay-${returnStayId}`;
+      return;
+    }
+
     if (loggedInUser.role === 'admin') {
       handleNavigate('home');
       return;
@@ -1186,57 +1315,103 @@ export default function App() {
     showToast(`Reservation marked as ${status}.`);
   };
 
-  const handleSendMessage = async (msg: any) => {
-    if (!chatStayId) return;
-    const res = await api.sendMessage(chatStayId, msg);
-    setThreads(prev => {
-      const idx = prev.findIndex(t => t.id === res.thread.id);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = res.thread;
-        return copy;
+  const findThreadForTarget = useCallback(
+    (stayId: string | null, explicitThreadId?: string | null): ChatThread | null => {
+      if (explicitThreadId) {
+        const exact = threads.find(t => t.id === explicitThreadId);
+        if (exact) return exact;
       }
-      return [res.thread, ...prev];
+      if (!stayId) return null;
+      const byStay = threads.filter(t => t.stayId === stayId || t.id === stayId);
+      if (byStay.length === 0) return null;
+      if (user?.role === 'guest' && user.email) {
+        const own = byStay.find(t => t.guestEmail?.toLowerCase() === user.email.toLowerCase());
+        if (own) return own;
+      }
+      return [...byStay].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+    },
+    [threads, user?.role, user?.email]
+  );
+
+  const handleSendMessage = async (msg: {
+    type: 'text' | 'offer' | 'counter';
+    text?: string;
+    amount?: number;
+    idempotencyKey?: string;
+  }) => {
+    if (!chatStayId) return;
+    const resolvedThread = findThreadForTarget(chatStayId, chatThreadId);
+    const targetId = resolvedThread?.id || chatThreadId || chatStayId;
+    const res = await api.sendMessage(targetId, {
+      ...msg,
+      checkIn: resolvedThread?.checkIn || searchCheckIn || undefined,
+      checkOut: resolvedThread?.checkOut || searchCheckOut || undefined,
+      guestEmail: resolvedThread?.guestEmail,
     });
+    if (res.thread) {
+      upsertThread(res.thread);
+      setChatThreadId(res.thread.id);
+    }
     showToast('Message sent.');
   };
 
-  const handleReplyOffer = async (action: 'accept' | 'decline') => {
-    if (!chatStayId) return;
-    const res = await api.replyOffer(chatStayId, action);
-    setThreads(prev => {
-      const idx = prev.findIndex(t => t.id === res.thread.id);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = res.thread;
-        return copy;
-      }
-      return [res.thread, ...prev];
+  const handleReplyOffer = async (
+    action: 'accept' | 'decline' | 'withdraw' | 'counter',
+    opts?: { counterAmount?: number; idempotencyKey?: string; threadId?: string }
+  ) => {
+    const resolvedThread =
+      (opts?.threadId ? findThreadForTarget(chatStayId, opts.threadId) : null) ||
+      findThreadForTarget(chatStayId, chatThreadId) ||
+      findThreadForTarget(negotiateStayId) ||
+      findThreadForTarget(activeStayId);
+    const targetId = opts?.threadId || resolvedThread?.id || chatThreadId || chatStayId || negotiateStayId || activeStayId;
+    if (!targetId) return;
+    const res = await api.replyOffer(targetId, action, {
+      counterAmount: opts?.counterAmount,
+      idempotencyKey: opts?.idempotencyKey,
+      checkIn: resolvedThread?.checkIn || searchCheckIn || undefined,
+      checkOut: resolvedThread?.checkOut || searchCheckOut || undefined,
     });
-    showToast(action === 'accept' ? 'Offer accepted!' : 'Offer declined.');
+    if (res.thread) {
+      upsertThread(res.thread);
+    }
+    const toastCopy =
+      action === 'accept'
+        ? 'Offer accepted!'
+        : action === 'decline'
+        ? 'Offer declined.'
+        : action === 'withdraw'
+        ? 'Offer withdrawn.'
+        : 'Counter-offer sent!';
+    showToast(toastCopy);
   };
 
-  const handleSubmitOffer = async (amount: number) => {
+  const handleSubmitOffer = async (amount: number, opts?: { checkIn?: string; checkOut?: string }) => {
     if (!negotiateStayId) return;
     if (!user) {
+      pendingAuthReturnStayIdRef.current = negotiateStayId;
       setAuthInitialMode('login');
       setAuthModalOpen(true);
       return;
     }
-    const res = await api.sendMessage(negotiateStayId, {
+    const resolvedThread = findThreadForTarget(negotiateStayId);
+    const targetId = resolvedThread?.id || negotiateStayId;
+    const checkIn = opts?.checkIn || searchCheckIn || undefined;
+    const checkOut = opts?.checkOut || searchCheckOut || undefined;
+    if (checkIn && checkOut) {
+      setSearchCheckIn(checkIn);
+      setSearchCheckOut(checkOut);
+    }
+    const res = await api.sendMessage(targetId, {
       type: 'offer',
       amount,
+      checkIn,
+      checkOut,
     });
-    setThreads(prev => {
-      const idx = prev.findIndex(t => t.id === res.thread.id);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = res.thread;
-        return copy;
-      }
-      return [res.thread, ...prev];
-    });
-    showToast(`Offer of KES ${amount.toLocaleString()} sent to host!`);
+    if (res.thread) {
+      upsertThread(res.thread);
+    }
+    showToast(`Offer of KES ${amount.toLocaleString()} / night sent to host!`);
   };
 
   const handlePostReview = async (data: any) => {
@@ -1320,8 +1495,11 @@ export default function App() {
   // Active stay helper
   const activeStay = stays.find(s => s.id === activeStayId) || null;
   const negotiateStay = stays.find(s => s.id === negotiateStayId) || null;
-  const chatStay = stays.find(s => s.id === chatStayId) || null;
-  const activeThread = threads.find(t => t.id === chatStayId || t.stayId === chatStayId) || null;
+  const chatStay =
+    stays.find(s => s.id === chatStayId) ||
+    ownerStays.find(s => s.id === chatStayId) ||
+    null;
+  const activeThread = findThreadForTarget(chatStayId, chatThreadId);
 
   const findBookingForStay = (stayObj: Stay | null, threadObj?: ChatThread | null) => {
     if (!stayObj) return null;
@@ -1341,13 +1519,9 @@ export default function App() {
     );
   };
 
-  const activeStayThread = activeStay
-    ? threads.find(t => t.id === activeStay.id || t.stayId === activeStay.id) || null
-    : null;
+  const activeStayThread = findThreadForTarget(activeStay?.id || null);
   const activeStayBooking = findBookingForStay(activeStay, activeStayThread);
-  const activeNegotiateThread = negotiateStay
-    ? threads.find(t => t.id === negotiateStay.id || t.stayId === negotiateStay.id) || null
-    : null;
+  const activeNegotiateThread = findThreadForTarget(negotiateStay?.id || null);
   const activeNegotiateBooking = findBookingForStay(negotiateStay, activeNegotiateThread);
   const activeChatBooking = findBookingForStay(chatStay, activeThread);
 
@@ -1556,13 +1730,23 @@ export default function App() {
             }}
             onCheckAvailability={id => setActiveStayId(id)}
             onBookNow={id => setActiveStayId(id)}
-            onChatHost={id => setChatStayId(id)}
+            onChatHost={id => {
+              setChatThreadId(null);
+              setChatStayId(id);
+            }}
             onNegotiate={id => setNegotiateStayId(id)}
             onAdvertiseStay={handleAdvertiseStay}
+            onUpdateStay={applyStayPatch}
             onNavigateCollection={slug => handleNavigate(`collection-${slug}`)}
             currency={currency}
             searchQuery={searchQuery}
             guestCount={guestCount}
+            checkIn={searchCheckIn}
+            checkOut={searchCheckOut}
+            onDatesChange={(cIn, cOut) => {
+              setSearchCheckIn(cIn);
+              setSearchCheckOut(cOut);
+            }}
             hasMore={staysHasMore}
             loadingMore={loadingMoreStays}
             onLoadMore={handleLoadMoreStays}
@@ -1580,9 +1764,7 @@ export default function App() {
             onBackToFeed={() => handleNavigate('home')}
             initialShortId={returnToShort?.shortId || null}
             currency={currency}
-            onUpdateStay={(id, updates) =>
-              setStays(prev => prev.map(s => (s.id === id ? { ...s, ...updates } : s)))
-            }
+            onUpdateStay={applyStayPatch}
             onOpenAuth={() => {
               setAuthInitialMode('login');
               setAuthModalOpen(true);
@@ -1662,9 +1844,17 @@ export default function App() {
               }}
               onCheckAvailability={id => setActiveStayId(id)}
               onBookNow={id => setActiveStayId(id)}
-              onChatHost={id => setChatStayId(id)}
+              onChatHost={id => {
+                setChatThreadId(null);
+                setChatStayId(id);
+              }}
+              onOpenChatThread={thread => {
+                setChatThreadId(thread.id);
+                setChatStayId(thread.stayId);
+              }}
               onNegotiate={id => setNegotiateStayId(id)}
               onAdvertiseStay={handleAdvertiseStay}
+              onUpdateStay={applyStayPatch}
               onCancelBooking={handleCancelBooking}
               onUpdateProfile={handleUpdateProfile}
               currency={currency}
@@ -1775,6 +1965,12 @@ export default function App() {
                   .catch(() => {});
               }}
               walletRefreshTick={walletRefreshTick}
+              threads={threads}
+              initialTab={ownerInitialTab}
+              onOpenChatThread={thread => {
+                setChatThreadId(thread.id);
+                setChatStayId(thread.stayId);
+              }}
               showToast={showToast}
             />
           )
@@ -1826,9 +2022,13 @@ export default function App() {
             }}
             onCheckAvailability={id => setActiveStayId(id)}
             onBookNow={id => setActiveStayId(id)}
-            onChatHost={id => setChatStayId(id)}
+            onChatHost={id => {
+              setChatThreadId(null);
+              setChatStayId(id);
+            }}
             onNegotiate={id => setNegotiateStayId(id)}
             onAdvertiseStay={handleAdvertiseStay}
+            onUpdateStay={applyStayPatch}
             onBackToFeed={() => handleNavigate('home')}
             onNavigateCollection={slug => handleNavigate(`collection-${slug}`)}
             onNavigateTripDating={() => handleNavigate('trip-dating')}
@@ -1917,8 +2117,14 @@ export default function App() {
         isSaved={!!activeStayId && wishlistIds.includes(activeStayId)}
         onToggleSave={handleToggleWishlist}
         onBook={handleBookStay}
-        onChatHost={id => setChatStayId(id)}
+        onChatHost={id => {
+          setChatThreadId(null);
+          setChatStayId(id);
+        }}
         onNegotiate={id => setNegotiateStayId(id)}
+        onReplyOffer={async (threadId, action, opts) => {
+          await handleReplyOffer(action, { ...(opts || {}), threadId });
+        }}
         onPostReview={handlePostReview}
         reviews={activeStayReviews}
         currency={currency}
@@ -1928,15 +2134,14 @@ export default function App() {
           setActiveStayIntent(null);
           window.location.hash = `stay-${id}`;
         }}
-        onUpdateStay={(id, updates) =>
-          setStays(prev => prev.map(s => (s.id === id ? { ...s, ...updates } : s)))
-        }
+        onUpdateStay={applyStayPatch}
         userWalletBalance={walletBalance}
         onOpenTopup={() => {
           setPlanWalletMode(true);
           setPlanModalOpen(true);
         }}
         onOpenAuth={() => {
+          if (activeStayId) pendingAuthReturnStayIdRef.current = activeStayId;
           setAuthInitialMode('login');
           setAuthModalOpen(true);
         }}
@@ -1947,6 +2152,12 @@ export default function App() {
         onBackToShort={handleBackToShort}
         activeBooking={activeStayBooking}
         activeThread={activeStayThread}
+        initialCheckIn={searchCheckIn}
+        initialCheckOut={searchCheckOut}
+        onDatesChange={(cIn, cOut) => {
+          setSearchCheckIn(cIn);
+          setSearchCheckOut(cOut);
+        }}
       />
 
       {/* 3. Negotiate Modal */}
@@ -1957,6 +2168,15 @@ export default function App() {
         isOpen={!!negotiateStayId}
         onClose={() => setNegotiateStayId(null)}
         onSubmitOffer={handleSubmitOffer}
+        onReplyOffer={async (action, opts) => {
+          await handleReplyOffer(action, opts);
+        }}
+        checkIn={searchCheckIn}
+        checkOut={searchCheckOut}
+        onDatesChange={(cIn, cOut) => {
+          setSearchCheckIn(cIn);
+          setSearchCheckOut(cOut);
+        }}
         currency={currency}
       />
 
@@ -1967,7 +2187,10 @@ export default function App() {
         booking={activeChatBooking}
         user={user}
         isOpen={!!chatStayId}
-        onClose={() => setChatStayId(null)}
+        onClose={() => {
+          setChatStayId(null);
+          setChatThreadId(null);
+        }}
         onSendMessage={handleSendMessage}
         onReplyOffer={handleReplyOffer}
       />

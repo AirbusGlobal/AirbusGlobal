@@ -7,6 +7,7 @@ import {
   User,
 } from '../../types';
 import type { DatabaseSchema } from '../types';
+import { getListingDisplayPricing } from '../../shared/pricingEngine';
 
 export const VALID_COLLECTION_IDS: readonly AirBusCollectionId[] = [
   'black-friday',
@@ -261,11 +262,11 @@ export function applyPublicStayFilters(
     }
 
     if (filter.minPrice && filter.minPrice > 0) {
-      list = list.filter(s => s.price >= filter.minPrice!);
+      list = list.filter(s => getListingDisplayPricing(s).finalPricePerNight >= filter.minPrice!);
     }
 
     if (filter.maxPrice && filter.maxPrice > 0) {
-      list = list.filter(s => s.price <= filter.maxPrice!);
+      list = list.filter(s => getListingDisplayPricing(s).finalPricePerNight <= filter.maxPrice!);
     }
 
     if (filter.types && filter.types.length > 0) {

@@ -33,6 +33,7 @@ import { VerifiedBadge } from './VerifiedBadge';
 import { SharedVideoPlayer } from './shared/SharedVideoPlayer';
 import { useCardTranslation } from '../context/TranslationContext';
 import { formatCount } from '../utils/formatCount';
+import { getListingDisplayPricing } from '../shared/pricingEngine';
 
 interface StayCardProps {
   stay: Stay;
@@ -44,6 +45,7 @@ interface StayCardProps {
   onChatHost: (stayId: string) => void;
   onNegotiate: (stayId: string) => void;
   onAdvertiseStay?: (stay: Stay) => void;
+  onUpdateStay?: (stayId: string, patch: Partial<Stay>) => void;
   onHover: (stayId: string | null) => void;
   currency: Currency;
   workView?: boolean;
@@ -80,6 +82,7 @@ export const StayCard: React.FC<StayCardProps> = ({
   onChatHost,
   onNegotiate,
   onAdvertiseStay,
+  onUpdateStay,
   onHover,
   currency,
   workView = false,
@@ -122,7 +125,7 @@ export const StayCard: React.FC<StayCardProps> = ({
   useEffect(() => {
     const onEngagement = (evt: Event) => {
       const payload = (evt as CustomEvent).detail || {};
-      if (payload.targetType === 'stay' && payload.targetId === stay.id) {
+      if ((payload.targetType === 'listing' || payload.targetType === 'stay') && payload.targetId === stay.id) {
         if (typeof payload.viewsCount === 'number') setViewsCount(payload.viewsCount);
         if (typeof payload.likesCount === 'number') setLikesCount(payload.likesCount);
       } else if (
@@ -136,6 +139,8 @@ export const StayCard: React.FC<StayCardProps> = ({
     window.addEventListener('airbus:engagement-update', onEngagement);
     return () => window.removeEventListener('airbus:engagement-update', onEngagement);
   }, [stay.id, ownerKey]);
+
+  const displayPricing = useMemo(() => getListingDisplayPricing(stay), [stay]);
 
   const liveAds = useMemo<AdRequest[]>(() => {
     const raw = stay.activeAds || [];
@@ -230,17 +235,21 @@ export const StayCard: React.FC<StayCardProps> = ({
     const prevLiked = isLiked;
     const prevCount = likesCount;
     const nextLiked = !prevLiked;
+    const optimisticCount = nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1);
     setIsLiked(nextLiked);
-    setLikesCount(nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1));
+    setLikesCount(optimisticCount);
     try {
       const res = await api.toggleLikeStay(stay.id);
       setIsLiked(res.liked);
       setLikesCount(res.likesCount);
+      onUpdateStay?.(stay.id, { isLikedByViewer: res.liked, likesCount: res.likesCount });
     } catch (err: any) {
       setIsLiked(prevLiked);
       setLikesCount(prevCount);
       if (err?.status === 401) {
-        window.dispatchEvent(new CustomEvent('airbus:require-auth'));
+        window.dispatchEvent(new CustomEvent('airbus:require-auth', { detail: { returnStayId: stay.id } }));
+      } else if (err?.message) {
+        window.dispatchEvent(new CustomEvent('airbus:toast', { detail: { message: err.message, type: 'error' } }));
       }
     }
   };
@@ -515,25 +524,21 @@ export const StayCard: React.FC<StayCardProps> = ({
           )}
         </div>
 
-        {/* Bottom Right Price Pill (With Black Friday & Escapes support) */}
+        {/* Bottom Right Price Pill (Single authoritative pricing engine — max 1 discount & 1 strikethrough) */}
         <div className="absolute right-2.5 bottom-2.5 text-right font-extrabold text-sm drop-shadow-[0_1px_4px_rgba(0,0,0,0.8)] z-10 flex flex-col items-end">
-          {stay.blackFridayOptIn && (
+          {!workView && displayPricing.hasDiscount && displayPricing.primaryDiscount && (
             <div className="flex items-center gap-1.5 mb-0.5">
               <span className="line-through text-stone-300/80 text-xs font-normal">
-                {formatMoney(stay.price)}
+                {formatMoney(displayPricing.basePricePerNight)}
               </span>
-              <span className="bg-rose-600 text-white font-black text-[10px] px-1.5 py-0.2 rounded shadow">
-                -{stay.blackFridayDiscountPercent || 50}% OFF
-              </span>
-            </div>
-          )}
-          {stay.isEscapeOffer && (
-            <div className="flex items-center gap-1.5 mb-0.5">
-              <span className="line-through text-stone-300/80 text-xs font-normal">
-                {formatMoney(stay.escapeOriginalPrice || stay.price)}
-              </span>
-              <span className="bg-amber-500 text-black font-black text-[10px] px-1.5 py-0.2 rounded shadow">
-                -{stay.escapeDiscountPercent || 25}% ESCAPE
+              <span
+                className={`${
+                  displayPricing.primaryDiscount.kind === 'black_friday'
+                    ? 'bg-rose-600 text-white'
+                    : 'bg-amber-500 text-black'
+                } font-black text-[10px] px-1.5 py-0.2 rounded shadow`}
+              >
+                {displayPricing.primaryDiscount.label}
               </span>
             </div>
           )}
@@ -542,14 +547,10 @@ export const StayCard: React.FC<StayCardProps> = ({
             <span className="text-white text-base tracking-tight font-black">
               {workView && stay.monthlyPrice
                 ? formatMoney(stay.monthlyPrice)
-                : stay.blackFridayOptIn
-                ? formatMoney(Math.round(stay.price * (1 - (stay.blackFridayDiscountPercent || 50) / 100)))
-                : stay.isEscapeOffer && stay.escapeOfferPrice
-                ? formatMoney(stay.escapeOfferPrice)
-                : formatMoney(stay.price)}
+                : formatMoney(displayPricing.finalPricePerNight)}
             </span>
             <span className="text-[11px] font-normal opacity-85 ml-1">
-              {workView && stay.monthlyPrice ? '/ month' : `for ${stay.nights || 1} ${(stay.nights || 1) === 1 ? 'night' : 'nights'}`}
+              {workView && stay.monthlyPrice ? '/ month' : '/ night'}
             </span>
           </div>
           {stay.isWorldWide && stay.localCurrency && stay.localCurrencyPrice && (

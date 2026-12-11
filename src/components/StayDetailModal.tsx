@@ -64,6 +64,14 @@ import { ComplimentaryGiftsSelector } from './ComplimentaryGiftsSelector';
 import { StayWeatherWidget } from './StayWeatherWidget';
 import { formatCount } from '../utils/formatCount';
 import { useTranslationContext, isLanguageRtl, isOriginalEnglish } from '../context/TranslationContext';
+import {
+  getListingDisplayPricing,
+  calculateQuote,
+  diffCalendarDays,
+  addCalendarDays,
+  getTodayDateOnly,
+  PriceQuote,
+} from '../shared/pricingEngine';
 
 
 interface StayDetailModalProps {
@@ -86,9 +94,16 @@ interface StayDetailModalProps {
     depositAcknowledged?: boolean;
     depositAmount?: number;
     selectedGifts?: string[];
+    quoteId?: string;
+    expectedTotal?: number;
   }) => Promise<Booking>;
   onChatHost: (stayId: string) => void;
   onNegotiate: (stayId: string) => void;
+  onReplyOffer?: (
+    threadId: string,
+    action: 'accept' | 'decline' | 'withdraw',
+    opts?: any
+  ) => Promise<void>;
   onPostReview: (data: { stayId: string; rating: number; comment: string }) => Promise<void>;
   reviews: Review[];
   currency: Currency;
@@ -105,6 +120,9 @@ interface StayDetailModalProps {
   onBackToShort?: () => void;
   activeBooking?: Booking | null;
   activeThread?: ChatThread | null;
+  initialCheckIn?: string;
+  initialCheckOut?: string;
+  onDatesChange?: (checkIn: string, checkOut: string) => void;
 }
 
 export const StayDetailModal: React.FC<StayDetailModalProps> = ({
@@ -117,6 +135,7 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
   onBook,
   onChatHost,
   onNegotiate,
+  onReplyOffer,
   onPostReview,
   reviews,
   currency,
@@ -133,12 +152,20 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
   onBackToShort,
   activeBooking = null,
   activeThread = null,
+  initialCheckIn,
+  initialCheckOut,
+  onDatesChange,
 }) => {
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const tomorrowStr = new Date(Date.now() + 864e5).toISOString().slice(0, 10);
+  const todayStr = getTodayDateOnly();
+  const minDefaultNights = Math.max(1, stay?.minNights || 1);
+  const resolvedDefaultIn = initialCheckIn && diffCalendarDays(initialCheckIn, initialCheckOut) >= 1 ? initialCheckIn : todayStr;
+  const resolvedDefaultOut =
+    initialCheckOut && diffCalendarDays(resolvedDefaultIn, initialCheckOut) >= 1
+      ? initialCheckOut
+      : addCalendarDays(resolvedDefaultIn, minDefaultNights);
 
-  const [checkIn, setCheckIn] = useState(todayStr);
-  const [checkOut, setCheckOut] = useState(new Date(Date.now() + 3 * 864e5).toISOString().slice(0, 10));
+  const [checkIn, setCheckIn] = useState(resolvedDefaultIn);
+  const [checkOut, setCheckOut] = useState(resolvedDefaultOut);
   const [guestCount, setGuestCount] = useState(stay?.guests ? Math.min(2, stay.guests) : 2);
   const [guestNote, setGuestNote] = useState('');
   const [bookingLoading, setBookingLoading] = useState(false);
@@ -150,6 +177,11 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
       : ['Kenyan Safari Kahawa & Fresh Ground AA Coffee Beans']
   );
   const [giftPickerOpen, setGiftPickerOpen] = useState(false);
+
+  // Authoritative server quote + 409 price-change warning
+  const [serverQuote, setServerQuote] = useState<(PriceQuote & { quoteId?: string; _key?: string }) | null>(null);
+  const [quoteWarning, setQuoteWarning] = useState<string | null>(null);
+  const [negActionLoading, setNegActionLoading] = useState(false);
 
   // Instalment & Deposit checkout states
   const [paymentType, setPaymentType] = useState<'full' | 'instalments'>('full');
@@ -169,7 +201,9 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
   const [mediaMode, setMediaMode] = useState<'video' | 'gallery'>('video');
 
   // Social metrics states (Local reactive for instant feedback)
-  const isInitiallyLiked = user && stay ? (stay.likedByUserEmails || []).includes(user.email) : false;
+  const isInitiallyLiked = Boolean(
+    stay?.isLikedByViewer || (user && stay && (stay.likedByUserEmails || []).includes(user.email))
+  );
   const isInitiallyFollowing = user && stay?.owner ? (stay.hostFollowedByUserEmails || []).includes(user.email) : false;
 
   const [liked, setLiked] = useState(isInitiallyLiked);
@@ -276,6 +310,64 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
       .catch(() => {});
   }, [stay?.id]);
 
+  // Sync dates when caller provides search dates or stay changes
+  useEffect(() => {
+    if (!isOpen || !stay) return;
+    const minNights = Math.max(1, stay.minNights || 1);
+    if (initialCheckIn && initialCheckOut && diffCalendarDays(initialCheckIn, initialCheckOut) >= 1) {
+      setCheckIn(initialCheckIn);
+      setCheckOut(initialCheckOut);
+    } else if (activeThread?.checkIn && activeThread?.checkOut && diffCalendarDays(activeThread.checkIn, activeThread.checkOut) >= 1) {
+      setCheckIn(activeThread.checkIn);
+      setCheckOut(activeThread.checkOut);
+    } else if (diffCalendarDays(checkIn, checkOut) < 1) {
+      setCheckIn(todayStr);
+      setCheckOut(addCalendarDays(todayStr, minNights));
+    }
+    setQuoteWarning(null);
+  }, [isOpen, stay?.id, initialCheckIn, initialCheckOut]);
+
+  // Fetch authoritative server quote when stay, dates, paymentType, or negotiation state change
+  useEffect(() => {
+    if (!isOpen || !stay?.id) return;
+    const n = diffCalendarDays(checkIn, checkOut);
+    if (n < 1) return;
+    let cancelled = false;
+    const reqKey = `${stay.id}|${checkIn}|${checkOut}|${paymentType}|${instalmentCount}|${activeThread?.negotiation?.state || ''}|${activeThread?.negotiation?.agreedPricePerNight || ''}`;
+    api
+      .calculateQuote({
+        stayId: stay.id,
+        checkIn,
+        checkOut,
+        paymentType,
+        instalmentCount,
+      })
+      .then(res => {
+        if (cancelled || !res?.quote) return;
+        setServerQuote({ ...res.quote, _key: reqKey });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isOpen,
+    stay?.id,
+    stay?.price,
+    stay?.blackFridayOptIn,
+    stay?.blackFridayDiscountPercent,
+    stay?.isEscapeOffer,
+    stay?.escapeOfferPrice,
+    checkIn,
+    checkOut,
+    paymentType,
+    instalmentCount,
+    user?.email,
+    activeThread?.negotiation?.state,
+    activeThread?.negotiation?.agreedPricePerNight,
+    activeThread?.updatedAt,
+  ]);
+
   // Sync state if stay changes
   useEffect(() => {
     if (stay) {
@@ -289,7 +381,7 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
       setLikesCount(stay.likesCount || 0);
       setFollowerCount(stay.hostFollowerCount || 12);
       setViewsCount(stay.views || 0);
-      setLiked(user ? (stay.likedByUserEmails || []).includes(user.email) : false);
+      setLiked(Boolean(stay.isLikedByViewer || (user && (stay.likedByUserEmails || []).includes(user.email))));
       setIsFollowing(user && stay.owner ? (stay.hostFollowedByUserEmails || []).includes(user.email) : false);
       setTranslationLang('English');
       setCustomLangInput('');
@@ -297,6 +389,7 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
       setTranslateError(null);
       setConfirmedBooking(null);
       setCheckoutStep('details');
+      setQuoteWarning(null);
     }
   }, [stay?.id, user?.email]);
 
@@ -307,10 +400,13 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
     const handler = (ev: Event) => {
       const detail = (ev as CustomEvent).detail;
       if (!detail) return;
-      if (detail.targetType === 'listing' && detail.targetId === stay.id) {
+      if ((detail.targetType === 'listing' || detail.targetType === 'stay') && detail.targetId === stay.id) {
         if (typeof detail.viewsCount === 'number') setViewsCount(detail.viewsCount);
         if (typeof detail.likesCount === 'number') setLikesCount(detail.likesCount);
-      } else if (detail.targetType === 'owner_follow' && String(detail.targetId || '').toLowerCase() === ownerKey) {
+      } else if (
+        (detail.targetType === 'host' || detail.targetType === 'owner_follow') &&
+        String(detail.targetId || '').toLowerCase() === ownerKey
+      ) {
         if (typeof detail.followerCount === 'number') setFollowerCount(detail.followerCount);
       }
     };
@@ -330,11 +426,11 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
     let cancelled = false;
     setTranslating(true);
     setTranslateError(null);
-    const stayNights = stay.nights || 1;
+    const pricingForLang = getListingDisplayPricing(stay, activeThread, { checkIn, checkOut });
     api
       .translateStay(stay.id, {
         targetLanguage: globalLanguage,
-        priceText: `${currency} ${Math.round(stay.price * (CURRENCY_RATES[currency] || 1)).toLocaleString()} for ${stayNights} ${stayNights === 1 ? 'night' : 'nights'}`,
+        priceText: `${currency} ${Math.round(pricingForLang.finalPricePerNight * (CURRENCY_RATES[currency] || 1)).toLocaleString()} / night`,
       })
       .then(res => {
         if (cancelled) return;
@@ -466,15 +562,28 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
   const isPlusLocked = Boolean(stay.plusLocked);
   const bookingLocked = isOwnerExpired || isPlusLocked;
 
-  // Pricing math
-  const nights = Math.max(1, Math.round((new Date(checkOut).getTime() - new Date(checkIn).getTime()) / 864e5));
-  const subtotal = stay.price * nights;
-  const cleaningFee = Math.round(stay.price * 0.15);
-  const serviceFee = 0; // AirBus has no escrow, so we don't collect a host booking fee.
-  const baseTotal = subtotal + cleaningFee;
+  // Shared authoritative pricing & calendar nights math
+  const nights = diffCalendarDays(checkIn, checkOut);
+  const effectiveNights = Math.max(1, nights);
+  const displayPricing = getListingDisplayPricing(stay, activeThread, { checkIn, checkOut });
+  const localQuote = calculateQuote({
+    stay,
+    checkIn,
+    checkOut,
+    nightsOverride: effectiveNights,
+    activeNegotiation: activeThread,
+    paymentType,
+  });
+  const expectedQuoteKey = `${stay.id}|${checkIn}|${checkOut}|${paymentType}|${instalmentCount}|${activeThread?.negotiation?.state || ''}|${activeThread?.negotiation?.agreedPricePerNight || ''}`;
+  const activeQuote = serverQuote && serverQuote._key === expectedQuoteKey ? serverQuote : localQuote;
+
+  const nightlyRate = activeQuote.finalPricePerNight;
+  const subtotal = activeQuote.subtotal;
+  const cleaningFee = activeQuote.cleaningFee;
+  const baseTotal = activeQuote.baseTotal;
   const instalmentSurcharge = Math.round(baseTotal * 0.10);
   const totalWithSurcharge = baseTotal + instalmentSurcharge;
-  const grandTotal = paymentType === 'instalments' ? totalWithSurcharge : baseTotal;
+  const grandTotal = activeQuote.total;
 
   // Calculate instalment due dates and amounts
   const getInstalmentSchedule = () => {
@@ -508,6 +617,7 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
   // Handle like toggle with optimistic updates
   const handleToggleLike = async () => {
     if (!user) {
+      window.dispatchEvent(new CustomEvent('airbus:require-auth', { detail: { returnStayId: stay.id } }));
       onOpenAuth?.();
       showToast?.('Please sign in to like this listing.');
       return;
@@ -523,12 +633,15 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
       const res = await api.toggleListingLike(stay.id);
       setLiked(res.isLiked);
       setLikesCount(res.likesCount);
-      onUpdateStay?.(stay.id, { likesCount: res.likesCount });
+      onUpdateStay?.(stay.id, { likesCount: res.likesCount, isLikedByViewer: res.isLiked });
     } catch (e: any) {
       setLiked(prevLiked);
       setLikesCount(prevCount);
       if (e?.status === 401) {
+        window.dispatchEvent(new CustomEvent('airbus:require-auth', { detail: { returnStayId: stay.id } }));
         onOpenAuth?.();
+      } else if (e?.message) {
+        showToast?.(e.message);
       }
     }
   };
@@ -615,10 +728,9 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
     setTranslating(true);
     setTranslateError(null);
     try {
-      const stayNights = stay.nights || 1;
       const res = await api.translateStay(stay.id, {
         targetLanguage: cleanLang,
-        priceText: `${formatMoney(stay.price)} for ${stayNights} ${stayNights === 1 ? 'night' : 'nights'}`,
+        priceText: `${formatMoney(nightlyRate)} / night`,
       });
       setTranslationLang(res.language || cleanLang);
       setTranslatedFields(res.isOriginal ? null : res.translated);
@@ -663,6 +775,7 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
 
   const handleBookingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setQuoteWarning(null);
     if (isPlusLocked) {
       alert('AirBus Plus VVVIP membership is required to book this listing.');
       return;
@@ -671,8 +784,8 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
       alert('This listing is temporarily unavailable.');
       return;
     }
-    if (!checkIn || !checkOut || checkOut <= checkIn) {
-      alert('Please select valid check-in and check-out dates.');
+    if (!checkIn || !checkOut || nights < 1) {
+      alert('Check-out date must be after check-in date.');
       return;
     }
     if (stay.depositRequired && !depositConfirmed) {
@@ -698,11 +811,21 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
         depositAcknowledged: Boolean(stay.depositRequired),
         depositAmount: stay.depositRequired ? stay.depositAmount : undefined,
         selectedGifts,
+        quoteId: activeQuote && 'quoteId' in activeQuote ? (activeQuote as any).quoteId : undefined,
+        expectedTotal: grandTotal,
       });
       setConfirmedBooking(b);
       setCheckoutStep('confirmation');
     } catch (err: any) {
-      alert(err.message || 'Booking request failed.');
+      if ((err?.code === 'PRICE_CHANGED' || err?.code === 'QUOTE_EXPIRED') && err?.updatedQuote) {
+        setServerQuote({ ...err.updatedQuote, _key: expectedQuoteKey });
+        setQuoteWarning(
+          err.message ||
+            `Price updated to ${stay.currency || 'KES'} ${Number(err.updatedQuote.total).toLocaleString()}. Please review the updated breakdown and confirm again.`
+        );
+      } else {
+        setQuoteWarning(err?.message || 'Booking request failed.');
+      }
     } finally {
       setBookingLoading(false);
     }
@@ -1342,13 +1465,21 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
               >
                 <div className="flex items-baseline justify-between gap-2">
                   <div>
+                    {displayPricing.hasDiscount && displayPricing.primaryDiscount && (
+                      <div className="flex items-center gap-1.5 mb-0.5">
+                        <span className="text-xs line-through text-stone-400 font-semibold">
+                          {formatMoney(displayPricing.basePricePerNight)}
+                        </span>
+                        <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-rose-500/15 text-[#e4002b]">
+                          {displayPricing.primaryDiscount.label}
+                        </span>
+                      </div>
+                    )}
                     <span className="text-2xl font-black text-stone-900 dark:text-white">
-                      {formatMoney(stay.price)}
+                      {formatMoney(nightlyRate)}
                     </span>
                     <span className="text-xs text-stone-500 ml-1">
-                      {translatedFields?.priceText
-                        ? `(${translatedFields.priceText})`
-                        : `for ${stay.nights || 1} ${(stay.nights || 1) === 1 ? 'night' : 'nights'}`}
+                      {translatedFields?.priceText ? `(${translatedFields.priceText})` : '/ night'}
                     </span>
                   </div>
                   <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
@@ -1359,6 +1490,68 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                       : 'Host approval'}
                   </span>
                 </div>
+
+                {/* Live Negotiation Outcome Banner */}
+                {activeThread?.negotiation && (
+                  <div className="text-xs">
+                    {activeThread.negotiation.state === 'ACCEPTED' && (
+                      <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 font-semibold">
+                        Host approved your price of {stay.currency || 'KES'} {activeThread.negotiation.agreedPricePerNight?.toLocaleString()} / night. Your new total for {effectiveNights} {effectiveNights === 1 ? 'night' : 'nights'} is {stay.currency || 'KES'} {grandTotal.toLocaleString()}.
+                      </div>
+                    )}
+                    {activeThread.negotiation.state === 'DECLINED' && (
+                      <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200 font-semibold">
+                        Host declined your offer. Standard rate applies.
+                      </div>
+                    )}
+                    {activeThread.negotiation.state === 'COUNTERED' && activeThread.negotiation.proposedBy === 'host' && (
+                      <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-2">
+                        <div className="font-bold text-amber-950 dark:text-amber-200">
+                          Host proposed {stay.currency || 'KES'} {activeThread.negotiation.currentOfferPerNight.toLocaleString()} / night.
+                        </div>
+                        {onReplyOffer && (
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              disabled={negActionLoading}
+                              onClick={async () => {
+                                setNegActionLoading(true);
+                                try {
+                                  await onReplyOffer(activeThread.id, 'accept');
+                                } finally {
+                                  setNegActionLoading(false);
+                                }
+                              }}
+                              className="flex-1 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Accept
+                            </button>
+                            <button
+                              type="button"
+                              disabled={negActionLoading}
+                              onClick={async () => {
+                                setNegActionLoading(true);
+                                try {
+                                  await onReplyOffer(activeThread.id, 'decline');
+                                } finally {
+                                  setNegActionLoading(false);
+                                }
+                              }}
+                              className="flex-1 py-1.5 rounded-full bg-stone-200 dark:bg-stone-800 text-rose-600 font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Decline
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {activeThread.negotiation.state === 'EXPIRED' && (
+                      <div className="p-2.5 rounded-xl bg-stone-100 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-300 font-semibold">
+                        Negotiation offer expired · Standard rate restored.
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* VISUAL BOOKING / NEGOTIATION STATUS TRACKER (Requested -> Negotiating -> Confirmed -> Completed) */}
                 {(confirmedBooking || activeBooking || activeThread) && (
@@ -1518,23 +1711,47 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                           type="date"
                           value={checkIn}
                           min={todayStr}
-                          onChange={e => setCheckIn(e.target.value)}
+                          onChange={e => {
+                            const nextIn = e.target.value;
+                            const nextOut =
+                              diffCalendarDays(nextIn, checkOut) >= 1
+                                ? checkOut
+                                : addCalendarDays(nextIn, Math.max(1, stay.minNights || 1));
+                            setCheckIn(nextIn);
+                            setCheckOut(nextOut);
+                            setQuoteWarning(null);
+                            onDatesChange?.(nextIn, nextOut);
+                          }}
                           className="w-full mt-1 px-2.5 py-1.5 bg-white dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs outline-none focus:border-[#e4002b]"
                           required
                         />
                       </div>
                       <div>
-                        <label className="text-[10px] font-bold text-stone-500 uppercase">Check-out</label>
+                        <label className="text-[10px] font-bold text-stone-500 uppercase">
+                          Check-out {nights >= 1 ? `(${nights} ${nights === 1 ? 'night' : 'nights'})` : ''}
+                        </label>
                         <input
                           type="date"
                           value={checkOut}
-                          min={tomorrowStr}
-                          onChange={e => setCheckOut(e.target.value)}
+                          min={addCalendarDays(checkIn, 1)}
+                          onChange={e => {
+                            const nextOut = e.target.value;
+                            setCheckOut(nextOut);
+                            setQuoteWarning(null);
+                            if (diffCalendarDays(checkIn, nextOut) >= 1) {
+                              onDatesChange?.(checkIn, nextOut);
+                            }
+                          }}
                           className="w-full mt-1 px-2.5 py-1.5 bg-white dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs outline-none"
                           required
                         />
                       </div>
                     </div>
+                    {nights < 1 && (
+                      <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                        Check-out date must be after check-in date.
+                      </div>
+                    )}
 
                     <div>
                       <label className="text-[10px] font-bold text-stone-500 uppercase">
@@ -1642,9 +1859,15 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                         <span>Back to Details</span>
                       </button>
                       <span className="text-[11px] text-stone-400">
-                        {nights} {nights === 1 ? 'night' : 'nights'} · {guestCount} guests
+                        {effectiveNights} {effectiveNights === 1 ? 'night' : 'nights'} · {guestCount} guests
                       </span>
                     </div>
+
+                    {quoteWarning && (
+                      <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-[11px] text-rose-700 dark:text-rose-300 font-semibold">
+                        {quoteWarning}
+                      </div>
+                    )}
 
                     {/* Prominent Platform Liability Disclaimer */}
                     <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
@@ -1791,7 +2014,7 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                     <div className="space-y-1.5 text-xs text-stone-500 pt-2 border-t border-stone-200 dark:border-stone-800">
                       <div className="flex justify-between">
                         <span>
-                          {formatMoney(stay.price)} × {nights} {nights === 1 ? 'night' : 'nights'}
+                          {formatMoney(nightlyRate)} × {effectiveNights} {effectiveNights === 1 ? 'night' : 'nights'}
                         </span>
                         <span>{formatMoney(subtotal)}</span>
                       </div>
@@ -1877,8 +2100,8 @@ export const StayDetailModal: React.FC<StayDetailModalProps> = ({
                 {stay.whatsapp && !bookingLocked && (
                   <a
                     ref={whatsappCtaRef}
-                    href={`https://wa.me/${stay.whatsapp.replace(/[^0-9]/g, '')}?text=Hello!%20I'm%20inquiring%20about%20your%20stay%20on%20AirBus:%20${encodeURIComponent(
-                      stay.title
+                    href={`https://wa.me/${stay.whatsapp.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(
+                      `Hello! I'm inquiring about your stay on AirBus: ${stay.title} (${formatMoney(nightlyRate)} / night, ${checkIn} to ${checkOut}, ${effectiveNights} ${effectiveNights === 1 ? 'night' : 'nights'}).`
                     )}`}
                     target="_blank"
                     rel="noopener noreferrer"
