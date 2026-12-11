@@ -2547,7 +2547,7 @@
       "cost": 1400,
       "startsAt": 1795701911201,
       "expiresAt": 1796911511201,
-      "status": "active",
+      "status": "expired",
       "impressions": 890,
       "clicks": 142,
       "createdAt": 1795701911201
@@ -15250,7 +15250,7 @@
   "subscriptionNotificationKeys": [],
   "passwordResetTokens": [],
   "authConsistencyReport": {
-    "checkedAt": 1796891341333,
+    "checkedAt": 1796980880025,
     "totalUsers": 3,
     "guestUsers": 1,
     "hostUsers": 1,

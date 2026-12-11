@@ -2381,11 +2381,60 @@ export const api = {
       totalRefunded: number;
     };
     entries: any[];
+    adverts?: any[];
     refunds: any[];
   }> {
-    return this.request(`/api/admin/finance/advert-revenue?period=${encodeURIComponent(period)}`, {
-      portalSlot: 'admin',
-    });
+    const raw: any = await this.request(
+      `/api/admin/finance/advert-revenue?period=${encodeURIComponent(period)}`,
+      { portalSlot: 'admin' }
+    );
+    const rawEntries = Array.isArray(raw?.entries)
+      ? raw.entries
+      : Array.isArray(raw?.adverts)
+      ? raw.adverts
+      : [];
+    const entries = rawEntries.map((entry: any) => ({
+      ...entry,
+      stayId: entry?.stayId || entry?.carrierListingId || '',
+      stayTitle: entry?.stayTitle || entry?.carrierListingTitle || entry?.carrierListingId || '',
+      ownerEmail: entry?.ownerEmail || entry?.ownerId || entry?.ownerName || '',
+    }));
+    const rawTotals = raw?.totals || {};
+    const bucket = rawTotals?.[period] || rawTotals?.all || rawTotals;
+    const refundedEntries = entries.filter(
+      (e: any) => Boolean(e?.refundedAt) || e?.status === 'refunded'
+    );
+    return {
+      ...raw,
+      period: raw?.period || period,
+      totals: {
+        ...rawTotals,
+        count: typeof rawTotals?.count === 'number' ? rawTotals.count : Number(bucket?.advertCount ?? entries.length ?? 0),
+        refundedCount:
+          typeof rawTotals?.refundedCount === 'number'
+            ? rawTotals.refundedCount
+            : refundedEntries.length,
+        totalFeesCollected:
+          typeof rawTotals?.totalFeesCollected === 'number'
+            ? rawTotals.totalFeesCollected
+            : Number(bucket?.totalFees ?? 0),
+        totalAdminShare:
+          typeof rawTotals?.totalAdminShare === 'number'
+            ? rawTotals.totalAdminShare
+            : Number(bucket?.totalAdminShare ?? 0),
+        totalOwnerShare:
+          typeof rawTotals?.totalOwnerShare === 'number'
+            ? rawTotals.totalOwnerShare
+            : Number(bucket?.totalOwnerShare ?? 0),
+        totalRefunded:
+          typeof rawTotals?.totalRefunded === 'number'
+            ? rawTotals.totalRefunded
+            : Number(bucket?.totalRefunded ?? 0),
+      },
+      entries,
+      adverts: Array.isArray(raw?.adverts) ? raw.adverts : entries,
+      refunds: Array.isArray(raw?.refunds) ? raw.refunds : refundedEntries,
+    };
   },
 
   async runAdvertPaymentCheck(): Promise<{
@@ -2395,10 +2444,35 @@ export const api = {
     anomalies: any[];
     totalConservationOk: boolean;
   }> {
-    return this.request('/api/admin/finance/advert-reconciliation', {
+    const raw: any = await this.request('/api/admin/finance/advert-reconciliation', {
       method: 'POST',
       portalSlot: 'admin',
     });
+    const anomalies = Array.isArray(raw?.anomalies) ? raw.anomalies : [];
+    const anomaliesCount =
+      typeof raw?.anomaliesCount === 'number'
+        ? raw.anomaliesCount
+        : typeof raw?.anomalyCount === 'number'
+        ? raw.anomalyCount
+        : anomalies.length;
+    const totalAdverts =
+      typeof raw?.totalAdverts === 'number'
+        ? raw.totalAdverts
+        : Number(raw?.checkedAdverts ?? 0);
+    const totalConservationOk =
+      typeof raw?.totalConservationOk === 'boolean'
+        ? raw.totalConservationOk
+        : typeof raw?.healthy === 'boolean'
+        ? raw.healthy
+        : anomaliesCount === 0 && Number(raw?.walletAnomalies ?? 0) === 0;
+    return {
+      ...raw,
+      checkedAt: Number(raw?.checkedAt || Date.now()),
+      totalAdverts,
+      anomaliesCount,
+      anomalies,
+      totalConservationOk,
+    };
   },
 
   async recordAdView(id: string): Promise<{ recorded: boolean }> {
@@ -2413,14 +2487,16 @@ export const api = {
   async purchasePromotion(
     listingId: string,
     days: number,
-    idempotencyKey?: string
-  ): Promise<{ boost: BoostRecord; payment: PaymentRecord; message: string }> {
+    idempotencyKey?: string,
+    slot?: PortalSlot
+  ): Promise<{ boost: BoostRecord; payment: PaymentRecord; walletBalance?: number; message: string }> {
     const headers: Record<string, string> = {};
     if (idempotencyKey) {
       headers['Idempotency-Key'] = idempotencyKey;
     }
     return this.request('/api/promotions/purchase', {
       method: 'POST',
+      portalSlot: slot || 'owner',
       headers,
       body: JSON.stringify({ listingId, days, paymentMethod: 'wallet', idempotencyKey }),
     });
@@ -2791,6 +2867,7 @@ export const api = {
   async adminRemoveStayMedia(stayId: string, data: { mediaType: 'video' | 'photo'; photoUrl?: string; reason?: string }): Promise<{ stay: Stay }> {
     return this.request(`/api/admin/stays/${stayId}/media/remove`, {
       method: 'POST',
+      portalSlot: 'admin',
       body: JSON.stringify(data),
     });
   },
@@ -2798,6 +2875,7 @@ export const api = {
   async adminFlagStayMedia(stayId: string, data: { status: 'clean' | 'flagged' | 'under_review'; reason?: string }): Promise<{ stay: Stay }> {
     return this.request(`/api/admin/stays/${stayId}/media/flag`, {
       method: 'POST',
+      portalSlot: 'admin',
       body: JSON.stringify(data),
     });
   },
@@ -2806,6 +2884,7 @@ export const api = {
   async adminModerateStay(stayId: string, data: { action: 'approve' | 'reject' | 'suspend' | 'unsuspend' | 'delist' | 'relist' | 'delete'; reason?: string }): Promise<{ success: boolean; stay?: Stay }> {
     return this.request(`/api/admin/stays/${stayId}/moderate`, {
       method: 'POST',
+      portalSlot: 'admin',
       body: JSON.stringify(data),
     });
   },
@@ -2884,6 +2963,7 @@ export const api = {
   ): Promise<{ stay: Stay }> {
     return this.request(`/api/admin/review-queue/stays/${encodeURIComponent(id)}`, {
       method: 'POST',
+      portalSlot: 'admin',
       body: JSON.stringify({ action, admin_feedback }),
     });
   },
@@ -2895,6 +2975,7 @@ export const api = {
   ): Promise<{ profile: TripDatingProfile }> {
     return this.request(`/api/admin/review-queue/trip-dating/${encodeURIComponent(id)}`, {
       method: 'POST',
+      portalSlot: 'admin',
       body: JSON.stringify({ action, admin_feedback }),
     });
   },
@@ -2913,7 +2994,7 @@ export const api = {
 
   // Admin Subscriptions Moderation
   async getAdminSubscriptions(): Promise<{ subscriptions: any[]; total: number }> {
-    return this.request('/api/admin/subscriptions');
+    return this.request('/api/admin/subscriptions', { portalSlot: 'admin' });
   },
 
   async adminModerateSubscription(id: string, data: { action: 'approve' | 'reject' | 'extend' | 'revoke' | 'expire'; days?: number; reason?: string }): Promise<any> {

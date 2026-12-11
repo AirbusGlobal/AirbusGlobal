@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   User,
   Stay,
@@ -221,6 +221,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [listingRejectModalStay, setListingRejectModalStay] = useState<Stay | null>(null);
   const [listingRejectReason, setListingRejectReason] = useState('Listing does not meet content guidelines.');
   const [listingActionLoading, setListingActionLoading] = useState(false);
+  const [listingApproveBusyId, setListingApproveBusyId] = useState<string | null>(null);
 
   // Dedicated Admin Review Queue State (Listings & Trip Dating oldest pending first)
   const [reviewQueue, setReviewQueue] = useState<{
@@ -237,6 +238,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [reviewFeedback, setReviewFeedback] = useState('');
   const [reviewFeedbackError, setReviewFeedbackError] = useState<string | null>(null);
   const [reviewActionBusy, setReviewActionBusy] = useState(false);
+  const [reviewBusyItemId, setReviewBusyItemId] = useState<string | null>(null);
+  const [reviewSuccessBanner, setReviewSuccessBanner] = useState<{
+    title: string;
+    kind: 'stay' | 'trip_dating';
+    action: 'approved' | 'declined';
+    timestamp: number;
+  } | null>(null);
   const [reviewQueueLoading, setReviewQueueLoading] = useState(false);
   const [reviewQueueError, setReviewQueueError] = useState<string | null>(null);
   const [reviewVideoModal, setReviewVideoModal] = useState<{
@@ -834,8 +842,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const tabRef = useRef<AdminSubTab>(tab);
+  useEffect(() => {
+    tabRef.current = tab;
+  }, [tab]);
+
   useEffect(() => {
     if (!adminUser || adminUser.role !== 'admin' || !api.getToken('admin')) return;
+    if (tab !== 'queue' && !showLedgerAuditPanel) return;
     loadAdminPayments();
     if (showLedgerAuditPanel) {
       loadPaymentsAudit();
@@ -979,28 +993,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         clearInterval(interval);
         return;
       }
+      const activeTab = tabRef.current;
       api.getLiveUpdates('admin').then(res => {
         if (res?.counts) setLiveCounts(res.counts);
       }).catch(() => {});
-      api.getPaymentRecords(undefined, 'admin').then(res => {
-        if (Array.isArray(res?.payments)) setAllPayments(res.payments);
-      }).catch(stopOnAuthError);
       api.getAdminPaymentCounts().then(cnt => {
         if (cnt) setPaymentCounts(cnt);
       }).catch(stopOnAuthError);
-      if (tab === 'queue') {
+      if (activeTab === 'queue') {
+        api.getPaymentRecords(undefined, 'admin').then(res => {
+          if (Array.isArray(res?.payments)) setAllPayments(res.payments);
+        }).catch(stopOnAuthError);
         loadAdminPayments();
       }
-      api.getAdminWallets().then(res => {
-        if (res) {
-          setAdminWalletsData({
-            guestWallets: Array.isArray(res.guestWallets) ? res.guestWallets : [],
-            hostWallets: Array.isArray(res.hostWallets) ? res.hostWallets : [],
-            guestDeposits: Array.isArray(res.guestDeposits) ? res.guestDeposits : [],
-            hostDeposits: Array.isArray(res.hostDeposits) ? res.hostDeposits : [],
-          });
-        }
-      }).catch(stopOnAuthError);
+      if (activeTab === 'wallets' || activeTab === 'treasury') {
+        api.getAdminWallets().then(res => {
+          if (res) {
+            setAdminWalletsData({
+              guestWallets: Array.isArray(res.guestWallets) ? res.guestWallets : [],
+              hostWallets: Array.isArray(res.hostWallets) ? res.hostWallets : [],
+              guestDeposits: Array.isArray(res.guestDeposits) ? res.guestDeposits : [],
+              hostDeposits: Array.isArray(res.hostDeposits) ? res.hostDeposits : [],
+            });
+          }
+        }).catch(stopOnAuthError);
+      }
       api.getAdminReviewQueue().then(res => {
         if (res) setReviewQueue(normalizeReviewQueue(res));
       }).catch(stopOnAuthError);
@@ -1012,7 +1029,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       stopped = true;
       clearInterval(interval);
     };
-  }, [adminUser?.email, adminUser?.role, tab]);
+  }, [adminUser?.email, adminUser?.role]);
 
   useEffect(() => {
     if (!adminUser || adminUser.role !== 'admin' || !api.getToken('admin')) return;
@@ -1119,10 +1136,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           });
         }
       }).catch(() => {});
-      if (tab === 'queue') {
+      if (tabRef.current === 'queue') {
         loadAdminPayments();
       }
-      if (tab === 'treasury') {
+      if (tabRef.current === 'treasury') {
         loadAdminWalletAnalytics();
       }
       api.getAdminPaymentCounts().then(cnt => {
@@ -1130,15 +1147,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }).catch(() => {});
     };
     window.addEventListener('airbus:payment-update', onPaymentUpdate as EventListener);
-    const onActivityUpdate = () => {
-      loadAdminData();
+    const onActivityUpdate = (e: Event) => {
+      if (!adminUser || adminUser.role !== 'admin' || !api.getToken('admin')) return;
+      const kind = String((e as CustomEvent<any>)?.detail?.kind || '');
+      const activeTab = tabRef.current;
+      api.getLiveUpdates('admin').then(res => {
+        if (res?.counts) setLiveCounts(res.counts);
+      }).catch(() => {});
+      api.getAdminPaymentCounts().then(cnt => {
+        if (cnt) setPaymentCounts(cnt);
+      }).catch(() => {});
+      if (!kind || kind.startsWith('stay_') || kind.startsWith('trip_dating_')) {
+        api.getAdminReviewQueue().then(res => {
+          if (res) setReviewQueue(normalizeReviewQueue(res));
+        }).catch(() => {});
+        if (!kind || kind.startsWith('trip_dating_')) {
+          api.getAdminTripDatingCounts().then(res => {
+            if (res?.counts) setTripDatingCounts(res.counts);
+          }).catch(() => {});
+        }
+      }
+      if (kind === 'wallet_update' || kind === 'subscription_purchased' || kind === 'advert_activated') {
+        api.getWallet('admin').then(res => {
+          if (res?.wallet) setTreasuryWallet(res.wallet);
+          if (Array.isArray(res?.ledger)) setTreasuryLedger(res.ledger);
+        }).catch(() => {});
+        if (activeTab === 'treasury') {
+          loadAdminWalletAnalytics();
+          loadAdvertRevenueReport(advertRevenuePeriod);
+        }
+      }
     };
     window.addEventListener('airbus:activity-update', onActivityUpdate as EventListener);
     return () => {
       window.removeEventListener('airbus:payment-update', onPaymentUpdate as EventListener);
       window.removeEventListener('airbus:activity-update', onActivityUpdate as EventListener);
     };
-  }, [adminUser?.role, tab, payments]);
+  }, [adminUser?.role, payments]);
 
   const handleApprovePaymentRecord = async (payment: PaymentRecord) => {
     if (!adminUser || adminUser.role !== 'admin' || !api.getToken('admin')) return;
@@ -1222,7 +1267,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         `Approved KES ${approvedAmount.toLocaleString()} (${mpesaCode})! Wallet credited automatically.`
       );
       setApproveModalPayment(null);
-      loadAdminData();
+      api.getAdminPaymentCounts().then(cnt => { if (cnt) setPaymentCounts(cnt); }).catch(() => {});
+      if (tabRef.current === 'queue') loadAdminPayments();
+      if (tabRef.current === 'treasury') loadAdminWalletAnalytics();
+      api.getWallet('admin').then(w => {
+        if (w?.wallet) setTreasuryWallet(w.wallet);
+        if (Array.isArray(w?.ledger)) setTreasuryLedger(w.ledger);
+      }).catch(() => {});
       if (onPaymentModerated) {
         await Promise.resolve(onPaymentModerated()).catch(() => {});
       }
@@ -1236,12 +1287,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const currentPaymentsList = allPayments.length > 0 ? allPayments : payments;
-  const pendingPayments = currentPaymentsList.filter(p => p.status === 'pending' || p.canonicalStatus === PaymentStatus.PENDING);
+  const currentPaymentsList =
+    Array.isArray(allPayments) && allPayments.length > 0
+      ? allPayments
+      : Array.isArray(payments)
+      ? payments
+      : [];
+  const pendingPayments = currentPaymentsList.filter(
+    p => p && (p.status === 'pending' || p.canonicalStatus === PaymentStatus.PENDING)
+  );
   const syncedPendingCount =
     paymentCounts.total > 0 || adminPaymentsRows.length > 0
       ? paymentCounts.pending
-      : allPayments.length > 0
+      : currentPaymentsList.length > 0
       ? pendingPayments.length
       : (metrics?.pendingPayments ?? 0);
 
@@ -1610,7 +1668,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       </div>
 
       {/* DEDICATED REVIEW QUEUE TAB (Oldest Pending First) */}
-      {tab === 'review-queue' && (
+      {tab === 'review-queue' && (() => {
+        const rqStays = Array.isArray(reviewQueue?.stays) ? reviewQueue.stays : [];
+        const rqTripDating = Array.isArray(reviewQueue?.tripDating) ? reviewQueue.tripDating : [];
+        const rqCounts = {
+          stays: typeof reviewQueue?.counts?.stays === 'number' ? reviewQueue.counts.stays : rqStays.length,
+          tripDating: typeof reviewQueue?.counts?.tripDating === 'number' ? reviewQueue.counts.tripDating : rqTripDating.length,
+          total: typeof reviewQueue?.counts?.total === 'number' ? reviewQueue.counts.total : rqStays.length + rqTripDating.length,
+        };
+        return (
         <div className="space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-stone-200 dark:border-stone-800">
             <div>
@@ -1618,10 +1684,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <ShieldCheck className="w-5 h-5 text-emerald-500" />
                 <span>Admin Review Queue (Oldest Pending First)</span>
                 <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 text-xs font-bold">
-                  {reviewQueue.counts.total} pending
+                  {rqCounts.total} pending
                 </span>
                 <span className="text-[11px] font-semibold text-stone-500">
-                  (AirBus Listings: {reviewQueue.counts.stays} · Trip Dating Posts: {reviewQueue.counts.tripDating})
+                  (AirBus Listings: {rqCounts.stays} · Trip Dating Posts: {rqCounts.tripDating})
                 </span>
               </h3>
               <p className="text-xs text-stone-500 mt-0.5">
@@ -1638,6 +1704,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span>{reviewQueueLoading ? 'Refreshing...' : 'Refresh Queue'}</span>
             </button>
           </div>
+
+          {reviewSuccessBanner && (
+            <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 text-xs flex items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>
+                  {reviewSuccessBanner.action === 'approved' ? (
+                    <>
+                      <strong>Approved &amp; Published:</strong> &ldquo;{reviewSuccessBanner.title}&rdquo; is now live on the public feed.
+                    </>
+                  ) : (
+                    <>
+                      <strong>Declined with Feedback:</strong> &ldquo;{reviewSuccessBanner.title}&rdquo; returned to creator.
+                    </>
+                  )}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewSuccessBanner(null)}
+                className="p-1 rounded-full hover:bg-emerald-200/50 dark:hover:bg-emerald-800/50 cursor-pointer"
+                aria-label="Dismiss review notice"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {reviewQueueError && (
             <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-semibold flex items-center justify-between gap-2">
@@ -1664,7 +1757,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }`}
             >
               <Building className="w-4 h-4" />
-              <span>AirBus Listings ({reviewQueue.counts.stays})</span>
+              <span>AirBus Listings ({rqCounts.stays})</span>
             </button>
             <button
               type="button"
@@ -1676,29 +1769,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }`}
             >
               <Flame className="w-4 h-4" />
-              <span>Trip Dating Posts ({reviewQueue.counts.tripDating})</span>
+              <span>Trip Dating Posts ({rqCounts.tripDating})</span>
             </button>
           </div>
 
           {/* Sub-Tab 1: Airbus Listings */}
           {reviewSubTab === 'stays' && (
             <div className="space-y-4">
-              {reviewQueue.stays.length === 0 ? (
+              {rqStays.length === 0 ? (
                 <div className="p-10 text-center bg-white dark:bg-[#15171e] rounded-3xl border border-stone-200 dark:border-stone-800 text-xs text-stone-500">
                   No AirBus Listings pending review.
                 </div>
               ) : (
-                reviewQueue.stays.map((stay, idx) => {
+                rqStays.map((stay, idx) => {
+                  const mediaPhotos = Array.isArray(stay.media?.photos)
+                    ? stay.media.photos.map((p: any) => (typeof p === 'string' ? p : p?.url)).filter(Boolean)
+                    : [];
+                  const legacyImages = Array.isArray(stay.images) ? stay.images.filter(Boolean) : [];
                   const stayPhotos: string[] = Array.from(
                     new Set(
                       [
-                        ...(stay.media?.photos?.map(p => p.url) || []),
-                        ...(stay.images || []),
+                        ...mediaPhotos,
+                        ...legacyImages,
                         stay.thumbnailUrl || '',
                       ].filter(Boolean)
                     )
                   );
                   const fullStayVideoUrl = stay.media?.video?.url || stay.videoUrl || stay.youtubeUrl || '';
+                  const isApprovingThis = reviewBusyItemId === stay.id;
                   return (
                     <div
                       key={stay.id}
@@ -1708,7 +1806,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div>
                           <div className="flex flex-wrap items-center gap-1.5 mb-1">
                             <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 text-[10px] font-bold">
-                              Queue #{idx + 1} · Submitted {new Date(stay.createdAt).toLocaleString()}
+                              Queue #{idx + 1} · Submitted {stay.createdAt ? new Date(stay.createdAt).toLocaleString() : 'Recently'}
                             </span>
                             {stay.isPlusVVVIP && (
                               <span className="px-2 py-0.5 rounded-full bg-purple-600 text-white text-[10px] font-bold">
@@ -1743,36 +1841,59 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </div>
                           <h4 className="text-base font-extrabold text-stone-900 dark:text-white">{stay.title}</h4>
                           <p className="text-xs text-stone-500">
-                            {stay.location} · KES {stay.price.toLocaleString()}/night · Host: {stay.hostName || stay.owner || stay.ownerEmail} ({stay.ownerEmail})
+                            {stay.location} · KES {Number(stay.price ?? 0).toLocaleString()}/night · Host: {stay.hostName || stay.owner || stay.ownerEmail} ({stay.ownerEmail})
                           </p>
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            disabled={reviewActionBusy}
+                            disabled={reviewActionBusy || isApprovingThis}
                             onClick={async () => {
                               setReviewActionBusy(true);
+                              setReviewBusyItemId(stay.id);
                               try {
                                 await api.moderateReviewQueueStay(stay.id, 'approve');
+                                setReviewQueue(prev => {
+                                  const nextStays = (Array.isArray(prev.stays) ? prev.stays : []).filter(item => item.id !== stay.id);
+                                  const nextTrip = Array.isArray(prev.tripDating) ? prev.tripDating : [];
+                                  return {
+                                    stays: nextStays,
+                                    tripDating: nextTrip,
+                                    counts: {
+                                      stays: nextStays.length,
+                                      tripDating: nextTrip.length,
+                                      total: nextStays.length + nextTrip.length,
+                                    },
+                                  };
+                                });
+                                setReviewSuccessBanner({
+                                  title: stay.title,
+                                  kind: 'stay',
+                                  action: 'approved',
+                                  timestamp: Date.now(),
+                                });
                                 showToast?.(`Approved listing "${stay.title}". It is now live at the top of the feed!`);
-                                await refreshReviewQueue();
-                                loadAdminData();
+                                void Promise.resolve(onPaymentModerated?.()).catch(() => {});
+                                void api.getLiveUpdates('admin').then(res => {
+                                  if (res?.counts) setLiveCounts(res.counts);
+                                }).catch(() => {});
                               } catch (err: any) {
-                                showToast?.(err.message || 'Approval failed');
+                                showToast?.(err?.message || 'Approval failed');
                               } finally {
                                 setReviewActionBusy(false);
+                                setReviewBusyItemId(null);
                               }
                             }}
                             className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                           >
                             <CheckCircle2 className="w-4 h-4" />
-                            <span>Approve</span>
+                            <span>{isApprovingThis ? 'Approving...' : 'Approve'}</span>
                           </button>
 
                           <button
                             type="button"
-                            disabled={reviewActionBusy}
+                            disabled={reviewActionBusy || isApprovingThis}
                             onClick={() => {
                               setReviewDeclineTarget({ kind: 'stay', id: stay.id, title: stay.title });
                               setReviewFeedback('');
@@ -1883,20 +2004,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {/* Sub-Tab 2: Trip Dating Posts */}
           {reviewSubTab === 'trip-dating' && (
             <div className="space-y-4">
-              {reviewQueue.tripDating.length === 0 ? (
+              {rqTripDating.length === 0 ? (
                 <div className="p-10 text-center bg-white dark:bg-[#15171e] rounded-3xl border border-stone-200 dark:border-stone-800 text-xs text-stone-500">
                   No Trip Dating posts pending review.
                 </div>
               ) : (
-                reviewQueue.tripDating.map((profile, idx) => {
+                rqTripDating.map((profile, idx) => {
                   const profilePhotos = Array.from(
                     new Set(
-                      [profile.full_body_photo, profile.primaryPhoto, ...(profile.photos || [])].filter(
+                      [profile.full_body_photo, profile.primaryPhoto, ...(Array.isArray(profile.photos) ? profile.photos : [])].filter(
                         Boolean
                       ) as string[]
                     )
                   );
                   const profileVideo = profile.videoUrl || profile.videos?.[0];
+                  const isApprovingThis = reviewBusyItemId === profile.id;
                   return (
                     <div
                       key={profile.id}
@@ -1906,7 +2028,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div>
                           <div className="flex items-center gap-2 mb-1">
                             <span className="px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950 text-rose-800 dark:text-rose-300 text-[10px] font-bold">
-                              Queue #{idx + 1} · Submitted {new Date(profile.createdAt).toLocaleString()}
+                              Queue #{idx + 1} · Submitted {profile.createdAt ? new Date(profile.createdAt).toLocaleString() : 'Recently'}
                             </span>
                             <span className="px-2 py-0.5 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300 text-[10px] font-bold capitalize">
                               {profile.gender}, {profile.age} yrs · {profile.city}
@@ -1923,29 +2045,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            disabled={reviewActionBusy}
+                            disabled={reviewActionBusy || isApprovingThis}
                             onClick={async () => {
                               setReviewActionBusy(true);
+                              setReviewBusyItemId(profile.id);
                               try {
                                 await api.moderateReviewQueueTripDating(profile.id, 'approve');
+                                setReviewQueue(prev => {
+                                  const nextStays = Array.isArray(prev.stays) ? prev.stays : [];
+                                  const nextTrip = (Array.isArray(prev.tripDating) ? prev.tripDating : []).filter(item => item.id !== profile.id);
+                                  return {
+                                    stays: nextStays,
+                                    tripDating: nextTrip,
+                                    counts: {
+                                      stays: nextStays.length,
+                                      tripDating: nextTrip.length,
+                                      total: nextStays.length + nextTrip.length,
+                                    },
+                                  };
+                                });
+                                setReviewSuccessBanner({
+                                  title: profile.fullName,
+                                  kind: 'trip_dating',
+                                  action: 'approved',
+                                  timestamp: Date.now(),
+                                });
                                 showToast?.(`Approved ${profile.fullName}. Profile is now live!`);
-                                await refreshReviewQueue();
-                                loadAdminData();
+                                void Promise.resolve(onPaymentModerated?.()).catch(() => {});
+                                void api.getAdminTripDatingCounts().then(res => {
+                                  if (res?.counts) setTripDatingCounts(res.counts);
+                                }).catch(() => {});
+                                void api.getLiveUpdates('admin').then(res => {
+                                  if (res?.counts) setLiveCounts(res.counts);
+                                }).catch(() => {});
                               } catch (err: any) {
-                                showToast?.(err.message || 'Approval failed');
+                                showToast?.(err?.message || 'Approval failed');
                               } finally {
                                 setReviewActionBusy(false);
+                                setReviewBusyItemId(null);
                               }
                             }}
                             className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                           >
                             <CheckCircle2 className="w-4 h-4" />
-                            <span>Approve</span>
+                            <span>{isApprovingThis ? 'Approving...' : 'Approve'}</span>
                           </button>
 
                           <button
                             type="button"
-                            disabled={reviewActionBusy}
+                            disabled={reviewActionBusy || isApprovingThis}
                             onClick={() => {
                               setReviewDeclineTarget({
                                 kind: 'trip_dating',
@@ -2037,7 +2185,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* TAB 1: PAYMENTS MODULE & AUDIT LEDGER */}
       {tab === 'queue' && (
@@ -4094,7 +4243,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   )}
 
       {/* TAB: ADMIN WALLET (GRAND WALLET · EAT Africa/Nairobi Reporting) */}
-      {tab === 'treasury' && (
+      {tab === 'treasury' && (() => {
+        const safePendingPayments = Array.isArray(pendingPayments) ? pendingPayments : [];
+        const safeAwTotals = Array.isArray(awTotals) ? awTotals : [];
+        const safeAwArchives = Array.isArray(awArchives) ? awArchives : [];
+        const safeAwLedgerEntries = Array.isArray(awLedger?.entries) ? awLedger.entries : [];
+        const advertEntries: any[] = Array.isArray(advertRevenueReport?.entries)
+          ? advertRevenueReport.entries
+          : Array.isArray((advertRevenueReport as any)?.adverts)
+          ? (advertRevenueReport as any).adverts
+          : [];
+        const advertTotalsAny = (advertRevenueReport?.totals || {}) as any;
+        const advertPeriodTotals = advertTotalsAny?.[advertRevenuePeriod] || {};
+        const advertTotalFees = Number(advertTotalsAny.totalFeesCollected ?? advertPeriodTotals.totalFees ?? 0);
+        const advertAdminShare = Number(advertTotalsAny.totalAdminShare ?? advertPeriodTotals.adminShare ?? 0);
+        const advertOwnerShare = Number(advertTotalsAny.totalOwnerShare ?? advertPeriodTotals.ownerShare ?? 0);
+        const advertRefundedCount = Number(advertTotalsAny.refundedCount ?? advertPeriodTotals.refundedCount ?? 0);
+        const advertTotalRefunded = Number(advertTotalsAny.totalRefunded ?? advertPeriodTotals.refundedAmount ?? 0);
+        return (
         <div className="space-y-5">
           {/* Header Banner & Action Bar (NO default withdraw or refund buttons — only gated Special Refund) */}
           <div className="p-5 rounded-3xl bg-gradient-to-r from-stone-950 via-stone-900 to-emerald-950/70 text-white border border-emerald-500/30 shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -4224,7 +4390,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                 <div>
                   <div className="font-extrabold text-sm">
-                    Approval Successful · KES {lastApprovedBanner.amount.toLocaleString()} Credited Automatically
+                    Approval Successful · KES {Number(lastApprovedBanner.amount || 0).toLocaleString()} Credited Automatically
                   </div>
                   <p className="text-[11px] text-emerald-800 dark:text-emerald-200 mt-0.5">
                     M-Pesa Code <strong className="font-mono">{lastApprovedBanner.mpesaCode}</strong> for{' '}
@@ -4256,9 +4422,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="flex items-center gap-2">
                   <CreditCard className="w-4 h-4 text-amber-500" />
                   <h4 className="text-sm font-extrabold text-stone-900 dark:text-white uppercase tracking-wider">
-                    Payments — Pending Payments ({pendingPayments.length})
+                    Payments — Pending Payments ({safePendingPayments.length})
                   </h4>
-                  {pendingPayments.length > 0 && (
+                  {safePendingPayments.length > 0 && (
                     <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 text-[10px] font-black uppercase">
                       Awaiting Approval
                     </span>
@@ -4271,7 +4437,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={loadAdminData}
+                  onClick={() => {
+                    api.getPaymentRecords(undefined, 'admin').then(res => {
+                      if (Array.isArray(res?.payments)) setAllPayments(res.payments);
+                    }).catch(() => {});
+                    api.getAdminPaymentCounts().then(cnt => {
+                      if (cnt) setPaymentCounts(cnt);
+                    }).catch(() => {});
+                    loadAdminWalletAnalytics();
+                    loadAdvertRevenueReport(advertRevenuePeriod);
+                  }}
                   className="px-3 py-1.5 rounded-xl border border-stone-200 dark:border-stone-700 text-xs font-bold flex items-center gap-1.5 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5 text-stone-400" />
@@ -4287,7 +4462,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            {pendingPayments.length === 0 ? (
+            {safePendingPayments.length === 0 ? (
               <div className="p-6 text-center rounded-2xl bg-stone-50 dark:bg-stone-900/50 border border-dashed border-stone-200 dark:border-stone-800 text-xs text-stone-500">
                 No pending M-Pesa deposits or payments waiting right now. New submissions appear here automatically.
               </div>
@@ -4306,7 +4481,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
-                    {pendingPayments.map(p => {
+                    {safePendingPayments.map(p => {
                       const amountDisplay = Number(p.claimedAmount ?? p.amountKes ?? p.amountSc ?? p.amount ?? 0);
                       const isHostPayment = p.userRole === 'owner' || (p.userRole as string) === 'host';
                       const isRowBusy = approvingPaymentId === p.id;
@@ -4430,7 +4605,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {Array.from(
                     new Set([
                       awSummary?.currentEatYear || new Date().getUTCFullYear(),
-                      ...awArchives.map(a => a.fiscalYear),
+                      ...safeAwArchives.map(a => a.fiscalYear),
                     ])
                   )
                     .sort((a, b) => b - a)
@@ -4480,7 +4655,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Visual Bar Chart + Table */}
-            {awTotals.length === 0 ? (
+            {safeAwTotals.length === 0 ? (
               <div className="p-6 text-center text-xs text-stone-400 bg-stone-50 dark:bg-stone-900/50 rounded-2xl">
                 No EAT wallet rollup entries match this period yet.
               </div>
@@ -4491,7 +4666,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     Recent {awGranularity} Net Totals (EAT)
                   </div>
                   {(() => {
-                    const topBuckets = awTotals.slice(0, 10);
+                    const topBuckets = safeAwTotals.slice(0, 10);
                     const maxVal = Math.max(1, ...topBuckets.map(b => Math.max(b.inflow, Math.abs(b.net))));
                     return topBuckets.map(bucket => {
                       const pct = Math.max(4, Math.round((Math.max(0, bucket.net) / maxVal) * 100));
@@ -4527,7 +4702,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
-                      {awTotals.slice(0, 12).map(b => (
+                      {safeAwTotals.slice(0, 12).map(b => (
                         <tr key={b.key}>
                           <td className="px-3 py-2 font-mono font-semibold text-stone-800 dark:text-stone-200">{b.key}</td>
                           <td className="px-3 py-2 text-emerald-600 dark:text-emerald-400 font-bold">
@@ -4666,32 +4841,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200 dark:border-stone-800">
                 <span className="text-[10px] uppercase font-bold text-stone-400 block">Total Fees Collected</span>
                 <span className="text-lg font-black text-stone-900 dark:text-white font-mono">
-                  KES {(advertRevenueReport?.totals?.totalFeesCollected || 0).toLocaleString()}
+                  KES {advertTotalFees.toLocaleString()}
                 </span>
               </div>
               <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200 dark:border-stone-800">
                 <span className="text-[10px] uppercase font-bold text-stone-400 block">Admin 50% Share</span>
                 <span className="text-lg font-black text-purple-600 dark:text-purple-400 font-mono">
-                  KES {(advertRevenueReport?.totals?.totalAdminShare || 0).toLocaleString()}
+                  KES {advertAdminShare.toLocaleString()}
                 </span>
               </div>
               <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200 dark:border-stone-800">
                 <span className="text-[10px] uppercase font-bold text-stone-400 block">Listing Owners 50% Share</span>
                 <span className="text-lg font-black text-emerald-600 dark:text-emerald-400 font-mono">
-                  KES {(advertRevenueReport?.totals?.totalOwnerShare || 0).toLocaleString()}
+                  KES {advertOwnerShare.toLocaleString()}
                 </span>
               </div>
               <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200 dark:border-stone-800">
-                <span className="text-[10px] uppercase font-bold text-stone-400 block">Refunded ({advertRevenueReport?.totals?.refundedCount || 0})</span>
+                <span className="text-[10px] uppercase font-bold text-stone-400 block">Refunded ({advertRefundedCount})</span>
                 <span className="text-lg font-black text-rose-600 dark:text-rose-400 font-mono">
-                  KES {(advertRevenueReport?.totals?.totalRefunded || 0).toLocaleString()}
+                  KES {advertTotalRefunded.toLocaleString()}
                 </span>
               </div>
             </div>
 
             {advertRevenueLoading ? (
               <div className="py-6 text-center text-xs text-stone-400">Loading advert split report...</div>
-            ) : !advertRevenueReport || advertRevenueReport.entries.length === 0 ? (
+            ) : !advertRevenueReport || advertEntries.length === 0 ? (
               <div className="p-6 text-center rounded-2xl bg-stone-50 dark:bg-stone-900/50 text-xs text-stone-400">
                 No paid adverts recorded in this period yet.
               </div>
@@ -4710,14 +4885,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
-                    {advertRevenueReport.entries.slice(0, 25).map((entry: any) => (
+                    {advertEntries.slice(0, 25).map((entry: any) => (
                       <tr key={entry.adId} className="hover:bg-stone-50 dark:hover:bg-stone-900/40">
                         <td className="px-3 py-2.5">
                           <div className="font-bold text-stone-900 dark:text-white truncate max-w-[200px]">{entry.title}</div>
-                          <div className="text-[10px] text-stone-500 font-mono">{entry.stayTitle || entry.stayId}</div>
+                          <div className="text-[10px] text-stone-500 font-mono">{entry.stayTitle || entry.carrierListingTitle || entry.stayId || entry.carrierListingId || '—'}</div>
                         </td>
                         <td className="px-3 py-2.5 font-mono text-[11px] text-stone-600 dark:text-stone-300">
-                          {entry.ownerEmail || '—'}
+                          {entry.ownerEmail || entry.ownerId || entry.ownerName || '—'}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono font-bold text-stone-900 dark:text-white">
                           KES {Number(entry.fee || 0).toLocaleString()}
@@ -4750,7 +4925,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   await api.refundAd(entry.adId, 'Admin-initiated advert refund reversal');
                                   showToast?.('Advert fee refunded and split reversed.');
                                   loadAdvertRevenueReport(advertRevenuePeriod);
-                                  loadAdminData();
+                                  loadAdminWalletAnalytics();
+                                  api.getWallet('admin').then(w => {
+                                    if (w?.wallet) setTreasuryWallet(w.wallet);
+                                  }).catch(() => {});
                                 } catch (err: any) {
                                   showToast?.(err?.message || 'Could not refund advert.');
                                 } finally {
@@ -4865,14 +5043,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
-                  {awLedger.entries.length === 0 ? (
+                  {safeAwLedgerEntries.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-3 py-8 text-center text-stone-400">
                         No Admin Wallet ledger entries found for these filters.
                       </td>
                     </tr>
                   ) : (
-                    awLedger.entries.map(entry => (
+                    safeAwLedgerEntries.map(entry => (
                       <tr key={entry.id} className="hover:bg-stone-50/70 dark:hover:bg-stone-900/40">
                         <td className="px-3 py-2.5 whitespace-nowrap">
                           <div className="font-semibold text-stone-800 dark:text-stone-200">
@@ -4983,13 +5161,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             </div>
 
-            {awArchives.length === 0 ? (
+            {safeAwArchives.length === 0 ? (
               <div className="p-4 rounded-2xl bg-stone-50 dark:bg-stone-900/50 text-xs text-stone-500">
                 No prior fiscal years have closed yet. Prior-year records automatically archive on Jan 1 00:00 EAT with balance carry-forward.
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {awArchives.map(arch => (
+                {safeAwArchives.map(arch => (
                   <div
                     key={arch.id}
                     className="p-4 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200 dark:border-stone-800 space-y-2 text-xs"
@@ -5028,7 +5206,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* TAB 2: LISTINGS MODERATION */}
       {tab === 'listings' && (
@@ -5136,16 +5315,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   {!((s.status === 'live' || s.status === 'PUBLISHED') && s.isApprovedByAdmin !== false && s.moderationState === 'APPROVED' && !s.isDelisted) && (
                     <button
+                      disabled={listingApproveBusyId === s.id}
                       onClick={async () => {
-                        await api.adminModerateStay(s.id, { action: 'approve' });
-                        showToast?.(`Listing "${s.title}" approved and live on public feed!`);
-                        await onPaymentModerated?.();
-                        loadAdminData();
-                        window.dispatchEvent(new CustomEvent('airbus:activity-update'));
+                        setListingApproveBusyId(s.id);
+                        try {
+                          await api.adminModerateStay(s.id, { action: 'approve' });
+                          setReviewQueue(prev => {
+                            const nextStays = (Array.isArray(prev.stays) ? prev.stays : []).filter(item => item.id !== s.id);
+                            const nextTrip = Array.isArray(prev.tripDating) ? prev.tripDating : [];
+                            return {
+                              stays: nextStays,
+                              tripDating: nextTrip,
+                              counts: {
+                                stays: nextStays.length,
+                                tripDating: nextTrip.length,
+                                total: nextStays.length + nextTrip.length,
+                              },
+                            };
+                          });
+                          showToast?.(`Listing "${s.title}" approved and live on public feed!`);
+                          void Promise.resolve(onPaymentModerated?.()).catch(() => {});
+                        } catch (err: any) {
+                          showToast?.(err?.message || 'Approval failed.');
+                        } finally {
+                          setListingApproveBusyId(null);
+                        }
                       }}
-                      className="px-3 py-1 bg-emerald-600 text-white rounded-full text-[11px] font-bold hover:bg-emerald-500 cursor-pointer shadow-xs"
+                      className="px-3 py-1 bg-emerald-600 text-white rounded-full text-[11px] font-bold hover:bg-emerald-500 cursor-pointer shadow-xs disabled:opacity-50"
                     >
-                      Approve Live
+                      {listingApproveBusyId === s.id ? 'Approving...' : 'Approve Live'}
                     </button>
                   )}
 
@@ -7880,16 +8078,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setReviewActionBusy(true);
                   setReviewFeedbackError(null);
                   try {
-                    if (reviewDeclineTarget.kind === 'stay') {
-                      await api.moderateReviewQueueStay(reviewDeclineTarget.id, 'decline', trimmed);
+                    const declinedTarget = reviewDeclineTarget;
+                    if (declinedTarget.kind === 'stay') {
+                      await api.moderateReviewQueueStay(declinedTarget.id, 'decline', trimmed);
                     } else {
-                      await api.declineAdminTripDatingSubmission(reviewDeclineTarget.id, trimmed);
+                      await api.declineAdminTripDatingSubmission(declinedTarget.id, trimmed);
                     }
-                    showToast?.(`Declined "${reviewDeclineTarget.title}" with creator feedback.`);
+                    setReviewQueue(prev => {
+                      const nextStays = declinedTarget.kind === 'stay'
+                        ? (Array.isArray(prev.stays) ? prev.stays : []).filter(item => item.id !== declinedTarget.id)
+                        : (Array.isArray(prev.stays) ? prev.stays : []);
+                      const nextTrip = declinedTarget.kind === 'trip_dating'
+                        ? (Array.isArray(prev.tripDating) ? prev.tripDating : []).filter(item => item.id !== declinedTarget.id)
+                        : (Array.isArray(prev.tripDating) ? prev.tripDating : []);
+                      return {
+                        stays: nextStays,
+                        tripDating: nextTrip,
+                        counts: {
+                          stays: nextStays.length,
+                          tripDating: nextTrip.length,
+                          total: nextStays.length + nextTrip.length,
+                        },
+                      };
+                    });
+                    setReviewSuccessBanner({
+                      title: declinedTarget.title,
+                      kind: declinedTarget.kind,
+                      action: 'declined',
+                      timestamp: Date.now(),
+                    });
+                    showToast?.(`Declined "${declinedTarget.title}" with creator feedback.`);
                     setReviewDeclineTarget(null);
                     setReviewFeedback('');
-                    await refreshReviewQueue();
-                    loadAdminData();
+                    void Promise.resolve(onPaymentModerated?.()).catch(() => {});
+                    if (declinedTarget.kind === 'trip_dating') {
+                      void api.getAdminTripDatingCounts().then(res => {
+                        if (res?.counts) setTripDatingCounts(res.counts);
+                      }).catch(() => {});
+                    }
                   } catch (err: any) {
                     setReviewFeedbackError(err.message || 'Decline failed.');
                   } finally {

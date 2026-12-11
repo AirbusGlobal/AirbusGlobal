@@ -1780,20 +1780,51 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       const res = await api.purchasePromotion(
         selectedStayIdForPromo,
         cleanDays,
-        idemKey
+        idemKey,
+        ownerPortalSlot
       );
       boostIdemKeyRef.current = '';
+      if (res?.boost) {
+        setBoostCampaigns(prev => [
+          res.boost,
+          ...(Array.isArray(prev) ? prev : []).filter(b => b.id !== res.boost.id),
+        ]);
+        const bStart = res.boost.boost_start ?? res.boost.starts_at ?? res.boost.startsAt ?? Date.now();
+        const bEnd = res.boost.boost_end ?? res.boost.ends_at ?? res.boost.endsAt ?? (Date.now() + cleanDays * 864e5);
+        setPromotions(prev => [
+          {
+            id: res.boost.id,
+            stayId: res.boost.listing_id || res.boost.listingId || selectedStayIdForPromo,
+            ownerEmail: res.boost.owner_id || res.boost.ownerId || user.email,
+            days: res.boost.days || cleanDays,
+            cost: res.boost.amount_paid ?? res.boost.cost_sc ?? res.boost.costSc ?? costKes,
+            startsAt: bStart,
+            expiresAt: bEnd,
+            status: 'active',
+            impressions: 0,
+            clicks: 0,
+            createdAt: res.boost.created_at ?? res.boost.createdAt ?? Date.now(),
+          },
+          ...(Array.isArray(prev) ? prev : []).filter(p => p.id !== res.boost.id),
+        ]);
+      }
+      const successMsg =
+        res.message ||
+        `Boost active for ${cleanDays} days! Paid KES ${costKes.toLocaleString()} from your Host wallet.`;
       setPromoFeedback({
         type: 'success',
-        msg: res.message || `Boost active for ${cleanDays} days! Paid KES ${costKes.toLocaleString()} from your Host wallet.`,
+        msg: successMsg,
       });
+      showToast?.(successMsg);
       fetchPromotions();
       fetchHostWallet();
       onRefreshWallet?.();
       onRefreshMyStays?.();
     } catch (err: any) {
       boostIdemKeyRef.current = '';
-      setPromoFeedback({ type: 'error', msg: err.message || 'Boost submission failed.' });
+      const errMsg = err.message || 'Boost submission failed.';
+      setPromoFeedback({ type: 'error', msg: errMsg });
+      showToast?.(errMsg);
     } finally {
       setPromoLoading(false);
     }
@@ -3312,6 +3343,23 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 </button>
               )}
             </div>
+
+            {promoFeedback && (
+              <div
+                className={`p-3 rounded-2xl text-xs font-semibold flex items-center gap-2 ${
+                  promoFeedback.type === 'success'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-800'
+                    : 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-800'
+                }`}
+              >
+                {promoFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                )}
+                <span>{promoFeedback.msg}</span>
+              </div>
+            )}
           </div>
 
           {/* Campaigns History & Live Performance Table */}

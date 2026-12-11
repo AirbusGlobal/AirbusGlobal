@@ -1824,6 +1824,9 @@ class DatabaseStore {
     collections?: Record<string, { ts: number; data: any }>;
   } = {};
   private lastTranslationOutageAlertAt = 0;
+  private atomicTxDepth = 0;
+  private saveBatchDepth = 0;
+  private pendingSaveAfterBatch = false;
 
   constructor() {
     this.data = this.load();
@@ -3043,20 +3046,30 @@ class DatabaseStore {
       };
     }
 
-    const result = fn();
-    this.data.idempotencyCache[cleanKey] = {
-      status,
-      response: result,
-      createdAt: now,
-    };
-    const keys = Object.keys(this.data.idempotencyCache);
-    if (keys.length > 500) {
-      keys
-        .sort((a, b) => (this.data.idempotencyCache![a]?.createdAt || 0) - (this.data.idempotencyCache![b]?.createdAt || 0))
-        .slice(0, keys.length - 500)
-        .forEach(k => delete this.data.idempotencyCache![k]);
+    this.saveBatchDepth += 1;
+    let result: T;
+    try {
+      result = fn();
+      this.data.idempotencyCache[cleanKey] = {
+        status,
+        response: result,
+        createdAt: now,
+      };
+      const keys = Object.keys(this.data.idempotencyCache);
+      if (keys.length > 500) {
+        keys
+          .sort((a, b) => (this.data.idempotencyCache![a]?.createdAt || 0) - (this.data.idempotencyCache![b]?.createdAt || 0))
+          .slice(0, keys.length - 500)
+          .forEach(k => delete this.data.idempotencyCache![k]);
+      }
+      this.pendingSaveAfterBatch = true;
+    } finally {
+      this.saveBatchDepth -= 1;
     }
-    this.save();
+    if (this.saveBatchDepth === 0 && this.atomicTxDepth === 0 && this.pendingSaveAfterBatch) {
+      this.pendingSaveAfterBatch = false;
+      this.saveDirect(this.data);
+    }
     return { deduplicated: false, status, response: result };
   }
 
@@ -4006,7 +4019,7 @@ class DatabaseStore {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
-      const serialized = JSON.stringify(d, null, 2);
+      const serialized = JSON.stringify(d);
       const tmpFile = `${DB_FILE}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
       fs.writeFileSync(tmpFile, serialized, 'utf-8');
       fs.renameSync(tmpFile, DB_FILE);
@@ -4017,6 +4030,10 @@ class DatabaseStore {
   }
 
   public save() {
+    if (this.atomicTxDepth > 0 || this.saveBatchDepth > 0) {
+      this.pendingSaveAfterBatch = true;
+      return;
+    }
     this.saveDirect(this.data);
   }
 
@@ -7084,6 +7101,14 @@ class DatabaseStore {
    * If any step fails, all financial, subscription, listing, and user changes are rolled back.
    */
   public runAtomicWalletTransaction<T>(fn: () => T): T {
+    if (this.atomicTxDepth > 0) {
+      this.atomicTxDepth += 1;
+      try {
+        return fn();
+      } finally {
+        this.atomicTxDepth -= 1;
+      }
+    }
     const clone = <V>(val: V): V => JSON.parse(JSON.stringify(val));
     const snapshot = {
       wallets: clone(this.data.wallets || {}),
@@ -7108,15 +7133,24 @@ class DatabaseStore {
       notifications: clone(this.data.notifications || []),
       auditLogs: clone(this.data.auditLogs || []),
     };
+    this.atomicTxDepth += 1;
+    let res: T;
     try {
-      const res = fn();
+      res = fn();
       this.rebuildPaymentIndexes();
-      return res;
     } catch (err) {
+      this.pendingSaveAfterBatch = false;
       Object.assign(this.data, snapshot);
       this.rebuildPaymentIndexes();
       throw err;
+    } finally {
+      this.atomicTxDepth -= 1;
     }
+    if (this.atomicTxDepth === 0 && this.saveBatchDepth === 0 && this.pendingSaveAfterBatch) {
+      this.pendingSaveAfterBatch = false;
+      this.saveDirect(this.data);
+    }
+    return res;
   }
 
   public recordWalletTransaction(tx: {
@@ -12422,6 +12456,7 @@ class DatabaseStore {
       return {
         boost,
         payment: payRes.payment,
+        walletBalance: this.getWallet(cleanEmail),
         message: `Boost activated immediately for KES ${costKes.toLocaleString()} (${days} days).`,
       };
     });
@@ -14651,9 +14686,6 @@ class DatabaseStore {
         createdAt: now,
       });
     }
-
-    // Commit atomic state change FIRST before flushing notifications, caches, or SSE
-    this.save();
 
     if (stagedNotif) {
       if (!this.data.notifications) this.data.notifications = [];
